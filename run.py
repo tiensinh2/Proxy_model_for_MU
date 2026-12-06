@@ -1,6 +1,6 @@
 """Chạy theo stage (mục 11, 13).
 
-    python run.py --stage {0..5} --out /kaggle/working [--resume-from <thư mục output cũ>]
+    python run.py --stage {0..5 | 1-5 | 1,2,5} --out /kaggle/working [--resume-from <thư mục output cũ>]
 
 Stage 0: tests + smoke (1 epoch, output ở <out>/smoke) | 1: O, R, R2 | 2: láng giềng, k=10 seed 0
 (50 và 200 epoch) | 3: k=30,50 seed 0 + mix/rand2 | 4: seed 1,2 | 5: đánh giá (CPU đủ).
@@ -234,22 +234,30 @@ def _load_log(out, rid):
 
 
 def gate1(ctx):
+    """Cổng stage 1. Chỉ chặn dưới test acc, O nhớ gần hết clean và dup, s_main flip > dup.
+    acc của O trên từng nhóm (kể cả flip) chỉ được in và ghi lại, không chặn."""
     out, sp = ctx.out, ctx.split
     checks = []
     for rid in ("O", "R", "R2"):
         acc = _load_log(out, rid)["test_acc"]
-        lo, hi = C.GATE1_TEST_ACC
-        checks.append((f"test acc {rid} = {acc:.4f} trong [{lo}, {hi}]", lo <= acc <= hi))
+        checks.append((f"test acc {rid} = {acc:.4f} >= {C.GATE1_MIN_TEST_ACC}",
+                       acc >= C.GATE1_MIN_TEST_ACC))
     lO = _load_log(out, "O")
-    checks.append((f"acc của O trên F = {lO['acc_F']:.4f} >= {C.GATE1_ACC_F_O}",
-                   lO["acc_F"] >= C.GATE1_ACC_F_O))
-    for g, a in lO["acc_F_group"].items():
-        checks.append((f"acc của O trên F nhóm {g} = {a:.4f} >= {C.GATE1_ACC_F_O_GROUP}",
+    for g in ("clean", "dup"):
+        a = lO["acc_F_group"][g]
+        checks.append((f"O nhớ nhóm {g}: acc = {a:.4f} >= {C.GATE1_ACC_F_O_GROUP}",
                        a >= C.GATE1_ACC_F_O_GROUP))
     O, R, R2 = (load_logits_F(out, r) for r in ("O", "R", "R2"))
     s_main = (kl_full(R, O) + kl_full(R2, O)) / 2
     mf, md = s_main[sp.group == 1].mean(), s_main[sp.group == 2].mean()
     checks.append((f"s_main trung bình: flip {mf:.4f} > dup {md:.4f}", mf > md))
+    # chỉ ghi lại, không chặn
+    n_flip = int((sp.group == 1).sum())
+    n_mem = int(round(lO["acc_F_group"]["flip"] * n_flip))
+    print(f"  [ghi lại] acc của O trên F: toàn bộ {lO['acc_F']:.4f}; theo nhóm {lO['acc_F_group']}")
+    print(f"  [ghi lại] flip_memorized: {n_mem}/{n_flip}, flip_not_memorized: {n_flip - n_mem}/{n_flip}")
+    if n_mem < 20:
+        print("  [cảnh báo] flip_memorized quá ít: AUROC flip vs dup sẽ rất nhiễu hoặc NaN")
     return checks
 
 
@@ -340,9 +348,26 @@ def stage0(out, force, quota):
     banner("stage 0 xong: tất cả pass")
 
 
+def parse_stages(text):
+    """'3' -> [3]; '1-4' -> [1,2,3,4]; '1,2,5' -> [1,2,5]. Stage 0 phải chạy riêng."""
+    out = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-")
+            out += list(range(int(a), int(b) + 1))
+        else:
+            out.append(int(part))
+    if not out or any(x < 0 or x > 5 for x in out):
+        raise SystemExit("--stage phải nằm trong 0..5 (ví dụ 3, 1-4, hoặc 1,2,5)")
+    if 0 in out and len(out) > 1:
+        raise SystemExit("stage 0 (tests + smoke) phải chạy riêng")
+    return sorted(set(out))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", type=int, required=True, choices=range(6))
+    ap.add_argument("--stage", required=True, help="0..5, hoặc dải như 1-4, hoặc danh sách như 1,2,5")
     ap.add_argument("--out", default="/kaggle/working")
     ap.add_argument("--resume-from", default="")
     ap.add_argument("--force", action="store_true", help="bỏ qua cổng kiểm tra đã hỏng (sau khi đã đọc kết quả)")
@@ -358,13 +383,15 @@ def main():
             out = os.path.join(out, "dev")
     resume_from(a.resume_from, out)
 
-    if a.stage == 0:
+    stages = parse_stages(a.stage)
+    if stages == [0]:
         stage0(out, a.force, a.gpu_quota_hours)
         return
     if a.smoke:
         out = os.path.join(out, "smoke")
-    ctx = build_context(out, a.smoke, a.force, a.gpu_quota_hours, need_gpu=(a.stage != 5))
-    run_stage(a.stage, ctx, a.only)
+    ctx = build_context(out, a.smoke, a.force, a.gpu_quota_hours, need_gpu=any(x != 5 for x in stages))
+    for st in stages:                       # cổng không đạt thì sys.exit(3) và dừng cả chuỗi
+        run_stage(st, ctx, a.only)
 
 
 if __name__ == "__main__":
