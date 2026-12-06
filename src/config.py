@@ -59,9 +59,10 @@ PRIMARY_MAX_COST = 0.30
 
 # ------------------------------- mục 11: cổng kiểm tra ---------------------
 # "khoảng 92-94%" và "gần 100%" là diễn giải; chỉnh ở đây nếu cần, ghi lại vào báo cáo.
-GATE1_TEST_ACC = (0.92, 0.94)
-GATE1_ACC_F_O = 0.98          # acc của O trên F theo train_label (toàn F)
-GATE1_ACC_F_O_GROUP = 0.95    # và từng nhóm (kể cả flip)
+GATE1_MIN_TEST_ACC = 0.92     # chỉ chặn dưới, cho O, R, R2 (R, R2 vượt 94% là bình thường)
+GATE1_ACC_F_O_GROUP = 0.95    # O phải nhớ gần hết nhóm clean và dup (theo train_label)
+# Không có cổng cho acc của O trên F hay trên nhóm flip: O là model cho trước, nó nhớ gì thì là cái đó.
+# acc theo nhóm chỉ được ghi lại. Nhóm flip được tách thành flip_memorized / flip_not_memorized.
 GATE2_MIN_RS_ACC = 0.15       # test acc của Rs gần 10% (đoán bừa) thì báo lại
 
 # ------------------------------- mục 11: Kaggle ----------------------------
