@@ -27,7 +27,7 @@ python run.py --stage {0..5} --out /kaggle/working [--resume-from <thư mục ou
 | Stage | Việc | Cổng kiểm tra (tự động) |
 |---|---|---|
 | 0 | tests, rồi smoke 1 epoch cho cả pipeline ở `<out>/smoke` | tất cả pass |
-| 1 | O, R, R2 | |
+| 1 | O, R, R2 | test acc >= 92% (chỉ chặn dưới); O nhớ nhóm clean và dup (acc >= 95%); s_main flip > dup. acc của O trên từng nhóm chỉ ghi lại |
 | 2 | láng giềng; k=10, seed 0, `nn` và `rand`, 50 epoch, và cặp `nn` 200 epoch | test acc của Rs không gần 10% |
 | 3 | k=30, 50 seed 0; `mix` và `rand2` ở k=10 seed 0 | |
 | 4 | seed 1, 2 | |
@@ -35,7 +35,7 @@ python run.py --stage {0..5} --out /kaggle/working [--resume-from <thư mục ou
 
 Tổng 3 + 36 + 12 + 2 = 53 run. Không đạt cổng thì `run.py` dừng (mã thoát 3) và báo. Chỉ dùng `--force` sau khi đã đọc
 kết quả và quyết định chạy tiếp. `max_lr` chỉ được chỉnh ở stage 1 theo accuracy, không theo KL; ghi lại giá trị đã dùng.
-Ngưỡng của cổng nằm ở `src/config.py` (`GATE*`): "khoảng 92-94%" và "gần 100%" trong spec là diễn giải của code.
+Ngưỡng của cổng nằm ở `src/config.py` (`GATE*`). Không có cổng cho acc của O trên F hay trên nhóm flip vì O là model cho trước.
 
 Mỗi run ghi `runs/{run_id}/` (`logits_F.npy`, `logits_test.npy`, `log.json`, `DONE`; `model.pt` chỉ cho O, R, R2).
 `log.json` có commit hash; mọi run dùng để so sánh phải cùng một commit (`summary.md` cảnh báo nếu không).
@@ -48,6 +48,14 @@ Kaggle: bật GPU và Internet, mở phiên mới thì gắn output phiên trư�
 `results_ranking.csv` (cả hiệu số ghép cặp và tỉ lệ so với trần nhiễu), `runs_summary.csv`, `cost.csv`,
 `figures/fig1..fig5`, `summary.md` (chỉ số liệu đã chạy, ghi rõ run lỗi hoặc thiếu).
 Chỉ commit kết quả nhỏ vào `results/` khi đã chạy thật, kèm commit hash. Không commit dữ liệu, trọng số, logits, token.
+
+## Ground truth cho nhóm flip
+
+`flip_memorized` = mẫu flip mà O đoán đúng nhãn đã train (argmax của O khớp `train_label`); còn lại là
+`flip_not_memorized`. Quy tắc cố định theo O, không phụ thuộc điểm của model phụ. AUROC flip vs dup
+(`auroc_flip_dup`) chỉ tính trên flip_memorized; `auroc_flipnm_dup` (flip_not_memorized vs dup) và
+`auroc_flip_dup_allflip` (định nghĩa cũ, toàn bộ flip) báo riêng. Tiêu chí chính (top 20% của s_main trên toàn F)
+không đổi. Nhóm flip gộp vẫn dùng cho Spearman và top 20% theo nhóm ở câu hỏi phụ.
 
 ## Quyết định cài đặt ở chỗ spec để mở (đều ghi trong `log.json` hoặc code)
 
