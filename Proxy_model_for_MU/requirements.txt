@@ -1,0 +1,2 @@
+# Kaggle đã có sẵn: torch, torchvision, numpy, pandas, scipy, matplotlib.
+# Code chỉ dùng các gói trên nên không cần cài thêm gói nào (không cài lại torch).
