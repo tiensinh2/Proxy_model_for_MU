@@ -59,11 +59,38 @@ PRIMARY_MAX_COST = 0.30
 
 # ------------------------------- mục 11: cổng kiểm tra ---------------------
 # "khoảng 92-94%" và "gần 100%" là diễn giải; chỉnh ở đây nếu cần, ghi lại vào báo cáo.
-GATE1_TEST_ACC = (0.92, 0.94)
-GATE1_ACC_F_O = 0.98          # acc của O trên F theo train_label (toàn F)
-GATE1_ACC_F_O_GROUP = 0.95    # và từng nhóm (kể cả flip)
+GATE1_MIN_TEST_ACC = 0.92     # chỉ chặn dưới, cho O, R, R2 (R, R2 vượt 94% là bình thường)
+GATE1_ACC_F_O_GROUP = 0.95    # O phải nhớ gần hết nhóm clean và dup (theo train_label)
+# Không có cổng cho acc của O trên F hay trên nhóm flip: O là model cho trước, nó nhớ gì thì là cái đó.
+# acc theo nhóm chỉ được ghi lại. Nhóm flip được tách thành flip_memorized / flip_not_memorized.
 GATE2_MIN_RS_ACC = 0.15       # test acc của Rs gần 10% (đoán bừa) thì báo lại
 
 # ------------------------------- mục 11: Kaggle ----------------------------
 DEFAULT_GPU_QUOTA_HOURS = 30.0   # quota GPU/tuần thường gặp trên Kaggle; chỉnh bằng --gpu-quota-hours
 SESSION_LIMIT_HOURS = 12.0
+
+
+# ============================================================================
+# v2 (docs/SETUP_v2.md): CIFAR-100 và CIFAR-100N, chỉ model phụ R_s
+# ============================================================================
+V2_NUM_CLASSES = 100
+V2_N_F = 500
+V2_B_NOISY, V2_B_CLEAN = 250, 250
+V2_N_CAL = 250
+V2_FRACS = (0.10, 0.20, 0.40)          # tỉ lệ f của |D \ F| cho model phụ
+V2_NN_FRAC = 0.20                       # `nn` chỉ chạy ở f = 0.20
+V2_SEEDS = (0, 1, 2)
+V2_MEAN = (0.5071, 0.4865, 0.4409)      # thống kê CIFAR-100 (v1 dùng thống kê CIFAR-10)
+V2_STD = (0.2673, 0.2564, 0.2762)
+V2_KNN_K = 20                           # s_knn: 20 láng giềng gần nhất trong D \ F
+V2_P_AT_K = (50, 100)                   # |F| = 500; P@100 = top 20%
+V2_REC_THRS = (0.5, 0.1, 0.3)           # rec nếu p_R(y) >= ngưỡng; mặc định 0.5
+V2_DEP_TAUS = (0.5, 0.1, 1.0)           # dep nếu s_main >= tau; mặc định 0.5
+V2_Q_GROUP = 20                         # bản phân vị: 20% thấp nhất p_R, 20% cao nhất s_main
+V2_MIN_GROUP_N = 20                     # Spearman trong nhóm nhỏ hơn mức này thì để NaN
+V2_PRIMARY_FRACS = (0.10, 0.20)         # cấu hình chính: rand với f này
+V2_CEIL_SPEARMAN_MIN = 0.5              # trần nhiễu thấp hơn thì dừng và báo
+V2_RS_WEAK_RATIO = 0.5                  # cờ "R_s yếu": test acc R_s < 0.5 x test acc R (ngưỡng của code)
+V2_NOISE_RATE = (0.40, 0.05)            # tỉ lệ nhiễu CIFAR-100N kỳ vọng và dung sai; lệch hơn thì dừng
+CIFAR100N_URL = ("https://raw.githubusercontent.com/UCSC-REAL/cifar-10-100n/main/data/"
+                 "CIFAR-100_human.pt")

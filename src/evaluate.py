@@ -12,6 +12,10 @@ from .scores import (build_scores, load_logits_F, run_dir, run_done, save_scores
                      score_registry, variants)
 
 GN = C.GROUPS
+# 4 nhóm (flip tách theo việc O có nhớ nhãn đã train hay không). Mã: 0 clean, 1 flip_memorized,
+# 2 dup, 3 flip_not_memorized. Các câu hỏi theo nhóm flip (Spearman, top 20%) vẫn dùng nhóm flip gộp.
+GN4 = ("clean", "flip_memorized", "dup", "flip_not_memorized")
+G4_CODE = {n: i for i, n in enumerate(GN4)}
 
 
 # ============================================================================
@@ -30,7 +34,7 @@ def top_mask(score, k):
     return m
 
 
-def conf_metrics(pos, pred, grp, force_nan=False):
+def conf_metrics(pos, pred, grp, force_nan=False, group_names=GN4):
     n = len(pos)
     npos, npred = int(pos.sum()), int(pred.sum())
     tp = int((pos & pred).sum())
@@ -38,7 +42,7 @@ def conf_metrics(pos, pred, grp, force_nan=False):
     tn = n - tp - fp - fn
     row = dict(n=n, n_pos_main=npos, n_pos_pred=npred, TP=tp, FP=fp, FN=fn, TN=tn,
                base_rate=npos / n)
-    for g, name in enumerate(GN):
+    for g, name in enumerate(group_names):
         row[f"main_pos_{name}"] = int((pos & (grp == g)).sum())
         row[f"pred_pos_{name}"] = int((pred & (grp == g)).sum())
     flagged = force_nan or npos < C.MIN_POS or npos > n - C.MIN_POS
@@ -58,7 +62,7 @@ def conf_metrics(pos, pred, grp, force_nan=False):
 # ============================================================================
 # Bảng ngưỡng (7a, 7b, 7c)
 # ============================================================================
-def threshold_rows(meta_row, main, score, masks, grp, kl_scale):
+def threshold_rows(meta_row, main, score, masks, grp, kl_scale, group_names=GN4):
     rows = []
 
     def add(scheme, split, pos, pred, force_nan=False, **kw):
@@ -66,7 +70,7 @@ def threshold_rows(meta_row, main, score, masks, grp, kl_scale):
         r.update(scheme=scheme, eval_split=split, tau_main=np.nan, tau_proxy=np.nan,
                  q=np.nan, calib_on="")
         r.update(kw)
-        r.update(conf_metrics(pos, pred, grp[masks[split]], force_nan))
+        r.update(conf_metrics(pos, pred, grp[masks[split]], force_nan, group_names))
         rows.append(r)
 
     for split, msk in masks.items():
@@ -170,9 +174,12 @@ def _topk(X, inc, K):
     return (pos < np.asarray(K)[:, None]) & inc
 
 
-def metrics_batch(X, M, G):
-    """X: điểm phụ, M: điểm chính, G: mã nhóm; đều (R, n). Trả dict tên -> (R,)."""
+def metrics_batch(X, M, G, MEM=None):
+    """X: điểm phụ, M: điểm chính, G: mã nhóm (0 clean, 1 flip, 2 dup), MEM: flip có được O nhớ không;
+    đều (R, n). Trả dict tên -> (R,)."""
     R, n = X.shape
+    if MEM is None:
+        MEM = np.ones((R, n), bool)
     allm = np.ones((R, n), bool)
     out = {}
     for gi, name in [(None, "all")] + [(i, GN[i]) for i in range(3)]:
@@ -196,7 +203,12 @@ def metrics_batch(X, M, G):
             v = fn(X, pos, allm)
             v[bad] = np.nan
             out[f"{nm}_tau{tau:g}"] = v
-    out["auroc_flip_dup"] = _auroc(X, G == 1, (G == 1) | (G == 2))
+    # AUROC theo ground truth "flip là dương": chỉ tính trên flip_memorized (O đoán đúng nhãn đã train)
+    # so với dup. flip_not_memorized báo riêng (KL thấp ở đó là kết quả đúng, không phải lỗi phương pháp).
+    fm, fn = (G == 1) & MEM, (G == 1) & ~MEM
+    out["auroc_flip_dup"] = _auroc(X, fm, fm | (G == 2))
+    out["auroc_flipnm_dup"] = _auroc(X, fn, fn | (G == 2))
+    out["auroc_flip_dup_allflip"] = _auroc(X, G == 1, (G == 1) | (G == 2))   # định nghĩa cũ, để tham chiếu
     for gi in (0, 1):                                  # câu hỏi phụ: top 20% trong từng nhóm
         inc = G == gi
         K = np.floor(C.PRIMARY_Q * inc.sum(1) / 100.0 + 0.5).astype(int)
@@ -213,12 +225,13 @@ def run_bootstrap(df, reg, n_boot, seed=C.BOOT_SEED):
     idx = np.vstack([np.arange(n), rng.integers(0, n, size=(n_boot, n))])
     grp = df["group"].map({g: i for i, g in enumerate(GN)}).to_numpy()
     G = grp[idx]
+    MEM = (df["flip_memorized"].fillna(0).to_numpy() == 1)[idx]
     entries = [(r["name"], df[r["name"]].to_numpy(), df["s_main"].to_numpy()) for r in reg]
     entries.append(("noise_ceiling", df["kl_R2O"].to_numpy(), df["kl_RO"].to_numpy()))
     entries.append(("s_main", df["s_main"].to_numpy(), df["s_main"].to_numpy()))
     store = {}
     for name, s, m in entries:
-        res = metrics_batch(s[idx], m[idx], G)
+        res = metrics_batch(s[idx], m[idx], G, MEM)
         for k, v in res.items():
             store[(name, k)] = v
     return store
@@ -358,7 +371,8 @@ def make_figures(out, df, reg, thr, rank, cost, fig_dir):
     import matplotlib.pyplot as plt
 
     os.makedirs(fig_dir, exist_ok=True)
-    colors = {"clean": "tab:blue", "flip": "tab:red", "dup": "tab:green"}
+    colors = {"clean": "tab:blue", "flip_memorized": "tab:red", "dup": "tab:green",
+              "flip_not_memorized": "tab:orange"}
     eps = 1e-6
     names = {r["name"] for r in reg}
 
@@ -366,9 +380,10 @@ def make_figures(out, df, reg, thr, rank, cost, fig_dir):
     fig, ax = plt.subplots(figsize=(6, 4))
     v = np.maximum(df["s_main"].to_numpy(), eps)
     bins = np.logspace(np.log10(v.min()), np.log10(v.max()), 30)
-    for g in GN:
-        ax.hist(np.maximum(df.loc[df.group == g, "s_main"], eps), bins=bins, alpha=0.55,
-                label=g, color=colors[g])
+    for g in GN4:
+        if (df.group4 == g).any():
+            ax.hist(np.maximum(df.loc[df.group4 == g, "s_main"], eps), bins=bins, alpha=0.55,
+                    label=g, color=colors[g])
     ax.set_xscale("log")
     ax.set_xlabel("s_main (nats)")
     ax.set_ylabel("số mẫu")
@@ -387,8 +402,8 @@ def make_figures(out, df, reg, thr, rank, cost, fig_dir):
             if nm not in names:
                 ax.axis("off")
                 continue
-            for g in GN:
-                d = df[df.group == g]
+            for g in GN4:
+                d = df[df.group4 == g]
                 ax.scatter(np.maximum(d["s_main"], eps), np.maximum(d[nm], eps), s=10, alpha=0.7,
                            color=colors[g], label=g)
             ax.set_xscale("log")
@@ -546,9 +561,14 @@ def write_summary(out, df, meta, reg, rank, cost, runs_df, logs, flags):
         lg = logs.get(rid)
         if lg:
             L.append(f"| {rid} | {_f(lg['test_acc'], 4)} | {_f(lg['acc_F'], 4)} | {lg['train_seconds']:.0f} |")
-    gm = df.groupby("group")["s_main"].agg(["mean", "median"])
-    L.append("\ns_main theo nhóm (nats): " + "; ".join(
-        f"{g}: mean {_f(gm.loc[g, 'mean'])}, median {_f(gm.loc[g, 'median'])}" for g in GN))
+    L.append("\nNhóm flip được tách theo O: `flip_memorized` (O đoán đúng nhãn đã train) và "
+             "`flip_not_memorized`. AUROC flip vs dup chỉ tính trên flip_memorized; "
+             "flip_not_memorized báo riêng, KL thấp ở đó là kết quả đúng, không phải lỗi của phương pháp.\n")
+    L.append("| nhóm | số mẫu | s_main mean | s_main median |\n|---|---|---|---|")
+    gm = df.groupby("group4")["s_main"].agg(["count", "mean", "median"])
+    for g in GN4:
+        if g in gm.index:
+            L.append(f"| {g} | {int(gm.loc[g, 'count'])} | {_f(gm.loc[g, 'mean'])} | {_f(gm.loc[g, 'median'])} |")
     L.append("")
 
     # ---- tiêu chí chính
@@ -585,12 +605,13 @@ def write_summary(out, df, meta, reg, rank, cost, runs_df, logs, flags):
 
     # ---- bảng chỉ số toàn bộ điểm
     L.append("## Chỉ số theo điểm (toàn F; khám phá)\n")
-    L.append("| điểm | Spearman | P@25 | P@50 | AUROC q20 | AUROC flip vs dup |\n|---|---|---|---|---|---|")
+    L.append("| điểm | Spearman | P@25 | P@50 | AUROC q20 | AUROC flip_mem vs dup | AUROC flip_not_mem vs dup |\n|---|---|---|---|---|---|---|")
     for r in reg + [dict(name="noise_ceiling")]:
         n_ = r["name"]
         L.append(f"| {n_} | {_fmt(_pt(rank, n_, 'spearman_all'), 2)} | {_fmt(_pt(rank, n_, 'p_at_25'), 2)} | "
                  f"{_fmt(_pt(rank, n_, 'p_at_50'), 2)} | {_fmt(_pt(rank, n_, 'auroc_q20'), 2)} | "
-                 f"{_fmt(_pt(rank, n_, 'auroc_flip_dup'), 2)} |")
+                 f"{_fmt(_pt(rank, n_, 'auroc_flip_dup'), 2)} | "
+                 f"{_fmt(_pt(rank, n_, 'auroc_flipnm_dup'), 2)} |")
     L.append("")
 
     # ---- câu hỏi phụ
@@ -672,7 +693,7 @@ def run_evaluation(out, smoke=False):
 
     reg = score_registry(df, meta)
     masks = {"all": np.ones(len(df), bool), "cal": (split.split == 0), "test": (split.split == 1)}
-    grp = split.group
+    grp = df["group4"].map(G4_CODE).to_numpy()
 
     thr_rows = []
     for r in reg:

@@ -58,7 +58,7 @@ def train(data, ids, labels, seed, batch_size, epochs, max_lr, device, verbose=T
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
 
-    model = ResNet18(width=C.MODEL_WIDTH).to(device).to(memory_format=torch.channels_last)
+    model = ResNet18(num_classes=getattr(data, "num_classes", 10), width=C.MODEL_WIDTH).to(device).to(memory_format=torch.channels_last)
     opt = torch.optim.SGD(model.parameters(), lr=max_lr, momentum=C.MOMENTUM,
                           nesterov=True, weight_decay=C.WEIGHT_DECAY)
     sched = torch.optim.lr_scheduler.OneCycleLR(
@@ -104,8 +104,9 @@ def train(data, ids, labels, seed, batch_size, epochs, max_lr, device, verbose=T
     tl_F = data.train_label[data.F_ids].cpu().numpy()
     acc_F = float((logits_F.argmax(1) == tl_F).mean())
     grp = data.split.group
-    acc_F_group = {C.GROUPS[g]: float((logits_F.argmax(1)[grp == g] == tl_F[grp == g]).mean())
-                   for g in range(3)}
+    names = getattr(data, "group_names", C.GROUPS)
+    acc_F_group = {names[g]: float((logits_F.argmax(1)[grp == g] == tl_F[grp == g]).mean())
+                   for g in range(len(names))}
     log = dict(
         loss=loss_hist, train_acc=acc_hist, test_acc=test_acc, acc_F=acc_F,
         acc_F_group=acc_F_group, train_seconds=train_seconds, n_train=int(n),

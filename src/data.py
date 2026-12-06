@@ -160,16 +160,19 @@ def build_images(x_train, split):
 # Dữ liệu trên GPU + augment theo batch
 # ============================================================================
 class GPUData:
-    def __init__(self, images, x_test, y_test, split, device):
+    def __init__(self, images, x_test, y_test, split, device, mean=C.MEAN, std=C.STD,
+                 num_classes=10, group_names=C.GROUPS):
         self.device = device
+        self.num_classes = num_classes
+        self.group_names = tuple(group_names)
         self.split = split
         self.X = torch.from_numpy(images).to(device)                # (50083,32,32,3) uint8
         self.Xte = torch.from_numpy(x_test).to(device)
         self.yte = torch.from_numpy(y_test).to(device)
         self.train_label = torch.from_numpy(split.train_label).to(device)
         self.F_ids = torch.from_numpy(split.F_ids).to(device)
-        mean = torch.tensor(C.MEAN, device=device).view(1, 3, 1, 1)
-        std = torch.tensor(C.STD, device=device).view(1, 3, 1, 1)
+        mean = torch.tensor(mean, device=device).view(1, 3, 1, 1)
+        std = torch.tensor(std, device=device).view(1, 3, 1, 1)
         self._mean, self._std = mean, std
 
     def normalize(self, xb):
