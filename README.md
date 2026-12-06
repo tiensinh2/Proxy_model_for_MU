@@ -27,7 +27,7 @@ python run.py --stage {0..5} --out /kaggle/working [--resume-from <thư mục ou
 | Stage | Việc | Cổng kiểm tra (tự động) |
 |---|---|---|
 | 0 | tests, rồi smoke 1 epoch cho cả pipeline ở `<out>/smoke` | tất cả pass |
-| 1 | O, R, R2 | test acc 92-94%; acc của O trên F >= 98% (từng nhóm >= 95%); s_main flip > dup |
+| 1 | O, R, R2 | |
 | 2 | láng giềng; k=10, seed 0, `nn` và `rand`, 50 epoch, và cặp `nn` 200 epoch | test acc của Rs không gần 10% |
 | 3 | k=30, 50 seed 0; `mix` và `rand2` ở k=10 seed 0 | |
 | 4 | seed 1, 2 | |
