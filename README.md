@@ -119,3 +119,48 @@ Quyết định cài đặt ở chỗ spec v2 để mở:
 - CIFAR-100N tải từ `raw.githubusercontent.com/UCSC-REAL/cifar-10-100n/main/data/CIFAR-100_human.pt` (hoặc file cùng tên
   trong `/kaggle/input`); assert `clean_label` trùng nhãn CIFAR-100 train, in tỉ lệ nhiễu (kỳ vọng 0.40 ± 0.05) và số mẫu mỗi lớp;
   lệch hoặc không tải được thì dừng và báo, không thay bằng nhiễu tự sinh.
+
+## v3: unlearn chỉ trên các mẫu được phân loại "cần quên"
+
+Đặc tả: [`docs/SETUP_v3.md`](docs/SETUP_v3.md). Code mới: `run_v3.py`, `tests_v3.py`, `src/select_v3.py`, `src/unlearn.py`,
+`src/metrics_v3.py`, `src/evaluate_v3.py`, notebook `notebooks/kaggle_run_v3.ipynb`. Dùng split và model của v2, không train lại.
+
+```
+python run_v3.py --stage 0 --out /kaggle/working                  # tests, kiểm tra mục 1, smoke
+python run_v3.py --stage 1 [--methods ...] [--hp neggrad.lr=3e-4]  # pilot ALL trên A, in utility theo bước
+python run_v3.py --freeze --p2-margin 0.10                         # chốt siêu tham số và biên P2, MỘT LẦN
+python run_v3.py --stage 2-6 --out /kaggle/working [--v2-dir <output v2>]
+```
+
+| Stage | Việc |
+|---|---|
+| 0 | tests, kiểm tra mục 1 (|F| = 500, commit, epochs = 50, smoke = False, có trọng số O) và smoke |
+| 1 | pilot ALL từng phương pháp trên A; chỉnh theo utility, không theo KL |
+| 2 | A, NegGrad, pha 1 (ALL, ORACLE, RAND x6) và cổng: ORACLE không được kém RAND |
+| 3 | A, NegGrad, pha 2 (s_rs x3, s_hybrid x3, conf_O) |
+| 4 | A, SalUn và SCRUB (cả hai pha, mỗi cell có cổng ORACLE >= RAND sau pha 1) |
+| 5 | B, cả ba phương pháp |
+| 6 | đánh giá (CPU): `summary_v3.md`, `results_v3.csv`, `criteria_v3.csv`, `figures/pareto_*.png` |
+
+Quy trình siêu tham số: stage 1 chạy ALL với giá trị khởi điểm (`V3_HP_DEFAULTS`) hoặc `--hp`, ghi `hparams_candidate.json`.
+Bạn đọc bảng utility, chỉnh (`--hp`) và chạy lại đến khi hài lòng, rồi `--freeze` (chỉ chạy được một lần; ghi cả biên P2).
+Stage 2 trở đi từ chối chạy nếu chưa có `hparams_v3.json`. Giá trị đã chốt dùng chung cho mọi chiến lược và cả hai dataset.
+
+Quyết định cài đặt ở chỗ spec để mở:
+- Checkpoint mỗi 50 bước cho cả ba phương pháp (không dùng "epoch"), tối đa 30 checkpoint (1500 bước), cộng điểm xuất phát (U = O).
+  NegGrad dừng sớm khi retain acc giảm quá 5 điểm; hai phương pháp kia chạy đủ bước (cộng bảo vệ NaN).
+- BatchNorm giữ thống kê chạy khi unlearn (batch forget nhỏ sẽ làm lệch thống kê); tham số affine vẫn được cập nhật.
+- SCRUB: teacher là O; mỗi bước lặp gồm một bước tối đa hóa KL (nhiệt độ T) trên batch U (chỉ trong `max_iters` bước đầu)
+  rồi một bước tối thiểu hóa gamma*CE + alpha*KL trên batch retain. SalUn: mặt nạ giữ top `ratio` trọng số theo |gradient| của CE trên U
+  tại O (ngưỡng toàn cục); mỗi bước dùng batch U với nhãn ngẫu nhiên (khác nhãn thật) cộng batch retain nhãn thật, nhân gradient với mặt nạ,
+  và đặt lại trọng số ngoài mặt nạ về giá trị của O (kiểm tra bằng `unmasked_params_changed = 0`).
+- Siêu tham số khởi điểm là của tôi, không phải kết quả chỉnh. Lưới trong literature (SCRUB: lr {5e-4, 1e-3, 5e-3, 1e-2}, ResNet msteps = 2;
+  SalUn: lr {5e-3, 1e-2, 1e-1}, ngưỡng mask {0.1..1.0}) đã được đối chiếu; mặc định chính xác của repo SalUn và SCRUB chưa được kiểm tra,
+  và tôi không có repo REGUN cũ của bạn, nên ba phương pháp được cài lại từ mô tả.
+- θ: balanced accuracy cực đại trên F_cal, hoà thì θ lớn nhất. RAND(S, k) lấy ngẫu nhiên trong F (500) cùng cỡ với U(S, k), rng theo (k, S).
+- Mốc so sánh: checkpoint đầu tiên mà test acc giảm >= δ điểm; chưa đạt thì "không đạt". Ô chỉ "đánh giá được" khi ALL, ORACLE, conf_O, S và RAND_S
+  đều đạt δ; chiến lược nhiều seed dùng các seed đã đạt.
+- Một ô đạt nếu tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3.
+- Membership AUROC (loss, mẫu F_test không được chọn so với test) tính trong lúc chạy ở mỗi checkpoint và lưu dạng số, vì không lưu logits test;
+  tham chiếu R, O tính bằng cùng hàm trong `reference.npz`.
+- Chưa cài các biến thể phụ: NegGrad+, đưa mẫu F không chọn vào retain. Chiến lược top-m: `--extras`.

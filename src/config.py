@@ -94,3 +94,33 @@ V2_RS_WEAK_RATIO = 0.5                  # cờ "R_s yếu": test acc R_s < 0.5 x
 V2_NOISE_RATE = (0.40, 0.05)            # tỉ lệ nhiễu CIFAR-100N kỳ vọng và dung sai; lệch hơn thì dừng
 CIFAR100N_URL = ("https://raw.githubusercontent.com/UCSC-REAL/cifar-10-100n/main/data/"
                  "CIFAR-100_human.pt")
+
+# ============================================================================
+# v3 (docs/SETUP_v3.md): unlearn chỉ trên các mẫu được phân loại "cần quên"
+# ============================================================================
+V3_METHODS = ("neggrad", "scrub", "salun")
+V3_NEED_TAU = 0.5                       # nhãn đáp án "cần quên": s_main >= 0.5
+V3_RS_VARIANT = "rand_f0.2"             # R_s của v2 dùng để chọn: rand, f = 0.2
+V3_SEEDS = (0, 1, 2)
+V3_TOPM = (100, 200)                    # phụ: chọn theo hạng cố định top-m (chỉ khi --extras)
+V3_RETAIN_EVAL_N = 10000
+V3_CKPT_EVERY = 50                      # lưu checkpoint mỗi 50 bước (mọi phương pháp)
+V3_MAX_CKPT = 30                        # tối đa 30 checkpoint (chưa kể điểm xuất phát U = O)
+V3_DELTAS = (0.5, 1.0, 2.0)             # độ giảm test acc (điểm phần trăm); 1.0 là chính
+V3_PRIMARY_DELTA = 1.0
+V3_P2_MARGIN = 0.10                     # đề xuất trong spec; PHẢI được chốt trước khi chạy (--freeze --p2-margin)
+V3_P3_MIN = 0.5
+V3_CELLS_REQUIRED = 5                   # đạt P1, P2, P3 ở ít nhất 5 trong 6 ô
+V3_NEGGRAD_RETAIN_DROP = 0.05           # NegGrad dừng khi retain acc giảm quá 5 điểm
+V3_MIA_MIN_N = 5
+V3_SMOKE_STEPS = 4                      # smoke: vài bước, checkpoint mỗi bước, đánh giá trên tập nhỏ
+V3_SMOKE_EVAL_N = 1000
+# Giá trị khởi điểm cho pilot (stage 1); KHÔNG phải kết quả đã chỉnh. Chỉnh theo utility trên ALL ở A,
+# rồi --freeze. Lưới tham khảo từ literature: SCRUB lr {5e-4,1e-3,5e-3,1e-2}, SalUn lr {5e-3,1e-2,1e-1}
+# và ngưỡng mask {0.1..1.0}; mặc định đúng của repo SalUn CHƯA được kiểm tra (xem README).
+V3_HP_DEFAULTS = dict(
+    neggrad=dict(lr=5e-4, momentum=0.9, weight_decay=0.0, forget_bs=64),
+    scrub=dict(lr=5e-4, momentum=0.9, weight_decay=5e-4, T=4.0, alpha=0.5, gamma=0.99,
+               max_iters=300, forget_bs=64, retain_bs=128),
+    salun=dict(lr=1e-2, momentum=0.9, weight_decay=5e-4, ratio=0.5, forget_bs=64, retain_bs=128),
+)

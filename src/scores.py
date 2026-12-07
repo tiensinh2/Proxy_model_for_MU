@@ -108,6 +108,13 @@ def build_scores(out, split):
     cols["kl_R2O"] = kl_full(R2, O)
     cols["s_main"] = (cols["kl_RO"] + cols["kl_R2O"]) / 2
     cols["s_conf_O"] = one_minus_p(O, y_train)
+    # flip_memorized: O đoán đúng nhãn đã train (argmax); chỉ định nghĩa cho nhóm flip.
+    # Quy tắc cố định theo O, không phụ thuộc điểm của model phụ.
+    mem = O.argmax(1) == y_train
+    g = split.group
+    cols["flip_memorized"] = np.where(g == 1, mem.astype(float), np.nan)
+    cols["group4"] = np.where(g == 0, "clean", np.where(g == 2, "dup",
+                              np.where(mem, "flip_memorized", "flip_not_memorized")))
 
     for k in C.KS:
         if os.path.exists(os.path.join(out, f"neighbors_k{k}.npz")):

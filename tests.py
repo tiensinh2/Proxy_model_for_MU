@@ -201,7 +201,24 @@ def test_model_and_aug(device):
     assert torch.allclose(z[0, 0, 0, 0].cpu(), torch.tensor((0 - C.MEAN[0]) / C.STD[0]), atol=1e-5)
 
 
-NO_GPU_TESTS = [test_split, test_flip_label_uniform, test_kl, test_one_minus_p_saturation, test_knn,
+def test_flip_memorized_auroc():
+    """auroc_flip_dup chỉ tính trên flip_memorized; flip_not_memorized có điểm thấp không làm hỏng nó."""
+    rng = np.random.default_rng(7)
+    G = np.repeat(np.array([0, 1, 2]), [84, 83, 83])[None, :]
+    MEM = np.ones((1, 250), bool)
+    flip_idx = np.where(G[0] == 1)[0]
+    MEM[0, flip_idx[:20]] = False                      # 20 flip không được nhớ
+    X = rng.uniform(0, 1, (1, 250))
+    X[0, flip_idx[20:]] += 5.0                         # flip_memorized có điểm cao
+    X[0, flip_idx[:20]] = -1.0                         # flip_not_memorized có điểm thấp nhất
+    res = metrics_batch(X, X.copy(), G, MEM)
+    assert res["auroc_flip_dup"][0] == 1.0, "chỉ flip_memorized so với dup"
+    assert res["auroc_flipnm_dup"][0] == 0.0
+    assert 0.5 < res["auroc_flip_dup_allflip"][0] < 1.0
+    assert np.isnan(metrics_batch(X, X.copy(), G, np.zeros((1, 250), bool))["auroc_flip_dup"][0])
+
+
+NO_GPU_TESTS = [test_flip_memorized_auroc, test_split, test_flip_label_uniform, test_kl, test_one_minus_p_saturation, test_knn,
                 test_run_specs, test_n_top, test_proxy_equals_main, test_calibrated_uses_only_cal]
 
 
