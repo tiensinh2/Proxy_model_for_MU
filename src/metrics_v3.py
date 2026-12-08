@@ -43,3 +43,57 @@ def membership_auc(loss_members, loss_nonmembers):
         return float("nan")
     r = rankdata(np.concatenate([-a, -b]))
     return float((r[:len(a)].sum() - len(a) * (len(a) + 1) / 2) / (len(a) * len(b)))
+
+
+def entropy_np(logits):
+    lp = log_softmax(logits, axis=1)
+    return -(np.exp(lp) * lp).sum(1)
+
+
+def softmax_np(logits):
+    return np.exp(log_softmax(logits, axis=1))
+
+
+def js_divergence(la, lb):
+    """JS divergence (nat) giữa softmax(la) và softmax(lb), từng mẫu."""
+    p, q = softmax_np(la), softmax_np(lb)
+    m = (p + q) / 2
+
+    def kl(a, b):
+        return np.where(a > 0, a * (np.log(np.maximum(a, 1e-300)) - np.log(np.maximum(b, 1e-300))), 0.0).sum(1)
+    return 0.5 * kl(p, m) + 0.5 * kl(q, m)
+
+
+def activation_distance(la, lb):
+    """Activation distance: L2 giữa softmax của hai model, từng mẫu."""
+    return np.linalg.norm(softmax_np(la) - softmax_np(lb), axis=1)
+
+
+def fit_logistic_1d(x, y, iters=100, l2=1e-3):
+    """Hồi quy logistic một đặc trưng (có chuẩn hoá) bằng Newton; tất định, không cần sklearn."""
+    x = np.asarray(x, float)
+    mu, sd = x.mean(), max(x.std(), 1e-12)
+    z = (x - mu) / sd
+    y = np.asarray(y, float)
+    w = b = 0.0
+    for _ in range(iters):
+        p = 1 / (1 + np.exp(-(w * z + b)))
+        g = np.array([((p - y) * z).sum() + l2 * w, (p - y).sum()])
+        r = p * (1 - p) + 1e-9
+        H = np.array([[(r * z * z).sum() + l2, (r * z).sum()], [(r * z).sum(), r.sum()]])
+        step = np.linalg.solve(H, g)
+        w, b = w - step[0], b - step[1]
+        if np.abs(step).max() < 1e-10:
+            break
+    return w, b, mu, sd
+
+
+def mia_efficacy(logits_retain, logits_test, logits_eval):
+    """MIA-efficacy kiểu SalUn: huấn luyện bộ phân loại logistic trên entropy để phân biệt mẫu retain (thành viên, 1)
+    với mẫu test (không thành viên, 0); trả tỉ lệ mẫu trong logits_eval bị phân loại là KHÔNG thuộc train."""
+    xr, xt = entropy_np(logits_retain), entropy_np(logits_test)
+    x = np.concatenate([xr, xt])
+    y = np.concatenate([np.ones(len(xr)), np.zeros(len(xt))])
+    w, b, mu, sd = fit_logistic_1d(x, y)
+    p_member = 1 / (1 + np.exp(-(w * (entropy_np(logits_eval) - mu) / sd + b)))
+    return float((p_member < 0.5).mean())

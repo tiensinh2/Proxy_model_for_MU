@@ -1,15 +1,14 @@
-"""v3: unlearn chỉ trên các mẫu được phân loại "cần quên" (docs/SETUP_v3.md). Dùng split và model của v2, không train lại.
+"""v3: unlearn chỉ trên các mẫu được phân loại "cần quên" (docs/SETUP_v3.md). MỘT lệnh, tự chạy toàn bộ.
 
-    python run_v3.py --stage {0..6 | 2-6 | 2,3} --out /kaggle/working [--v2-dir <thư mục output v2>]
-    python run_v3.py --stage 1 [--methods neggrad scrub salun] [--hp neggrad.lr=3e-4 ...]   # pilot ALL trên A
-    python run_v3.py --freeze [--p2-margin 0.10]     # chốt siêu tham số và biên P2 TRƯỚC khi chạy stage 2
+    python run.py --exp v3 --datasets A,B --out /kaggle/working/v3 [--time-budget-hours 11] [--reuse <thư mục output cũ>]
 
-Stage 0: tests + kiểm tra mục 1 + smoke | 1: pilot ALL trên A | 2: A NegGrad pha 1 (ALL, ORACLE, RAND) + cổng
-3: A NegGrad pha 2 (s_rs, s_hybrid, conf_O) | 4: A SalUn và SCRUB | 5: B cả ba phương pháp | 6: đánh giá (CPU)
-Output: <out>/v3/{A,B}/{phương pháp}/{chiến lược}/ và <out>/v3/summary_v3.md.
+Thứ tự: kiểm tra nhanh + smoke 1 bước -> mỗi dataset: split, O/R/R2, R_s (rand f=0.2, seed 0-2), điểm và chọn tập,
+tham chiếu, rồi unlearn (3 phương pháp x 15 chiến lược) -> đánh giá. Bước nào đã có DONE (hoặc run có DONE) thì bỏ qua.
+Lỗi toàn vẹn dữ liệu -> ghi STOPPED_<dataset>.txt rồi chạy tiếp dataset còn lại. Vấn đề chất lượng -> chỉ gắn cờ trong summary.md.
+--time-budget-hours: hết ngân sách thì hoàn tất run đang chạy, ghi RESUME.md và thoát sạch.
+Output: <out>/{A,B}/..., <out>/summary.md, report.md, report_table.csv, criteria_v3.csv, timing.csv, hparams.json, figures/.
 """
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -22,428 +21,479 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src import config as C                                                        # noqa: E402
-from src.select_v3 import (check_scores_columns, family_of, load_selection, make_selection,   # noqa: E402
-                           save_selection, strategy_ids)
+from src import config as C                                                                   # noqa: E402
+from src.select_v3 import check_scores_columns, make_selection, save_selection, strategy_ids  # noqa: E402
 
-EXPS = ("A", "B")
+HP_SOURCE = ("Mặc định cố định, KHÔNG chỉnh theo KL tới R. Giá trị khởi điểm của người cài; lưới trong literature đã đối chiếu "
+             "(SCRUB lr {5e-4,1e-3,5e-3,1e-2}, ResNet msteps=2; SalUn lr {5e-3,1e-2,1e-1}, ngưỡng mask {0.1..1.0}). "
+             "Mặc định chính xác của repo REGUN/SalUn/SCRUB chưa kiểm tra được; có thể không tối ưu cho CIFAR-100.")
+
+
+class OutOfTime(Exception):
+    pass
 
 
 def banner(msg):
     print("\n" + "=" * 78 + f"\n{msg}\n" + "=" * 78, flush=True)
 
 
-def stop(msg, code=4):
-    print("\nDỪNG VÀ BÁO: " + msg, flush=True)
-    raise SystemExit(code)
+class Budget:
+    """--time-budget-hours: không bắt đầu run mới nếu ước tính (thời gian run cùng loại gần nhất x hệ số) vượt ngân sách."""
+
+    def __init__(self, hours):
+        self.t0 = time.time()
+        self.limit = None if hours is None else hours * 3600
+        self.last = {}
+
+    def before(self, kind):
+        if self.limit is None:
+            return
+        if (time.time() - self.t0) + self.last.get(kind, 0.0) * C.V3_TIME_MARGIN > self.limit:
+            raise OutOfTime(kind)
+
+    def after(self, kind, secs):
+        self.last[kind] = secs
 
 
-def parse_stages(text):
-    out = []
-    for part in str(text).split(","):
-        part = part.strip()
-        if "-" in part:
-            a, b = part.split("-")
-            out += list(range(int(a), int(b) + 1))
-        else:
-            out.append(int(part))
-    if not out or any(x < 0 or x > 6 for x in out):
-        raise SystemExit("--stage phải nằm trong 0..6 (ví dụ 3, 2-6, hoặc 2,3,6)")
-    if 0 in out and len(out) > 1:
-        raise SystemExit("stage 0 phải chạy riêng")
-    return sorted(set(out))
+class Ctx:
+    """Ngữ cảnh của một dataset (dùng chung cho train và unlearn)."""
 
 
-def parse_hp(items):
-    """['neggrad.lr=3e-4', ...] -> {'neggrad': {'lr': 3e-4}}"""
-    out = {}
-    for it in items or []:
-        k, v = it.split("=")
-        m, key = k.split(".")
-        if m not in C.V3_HP_DEFAULTS or key not in C.V3_HP_DEFAULTS[m]:
-            raise SystemExit(f"--hp: không có siêu tham số {k}")
-        t = type(C.V3_HP_DEFAULTS[m][key])
-        out.setdefault(m, {})[key] = t(float(v)) if t is int else t(v)
-    return out
+def mark(d, name):
+    open(os.path.join(d, f"DONE_{name}"), "w").close()
 
 
-# ============================================================================
-# Kiểm tra đầu vào (mục 1)
-# ============================================================================
-def check_inputs(v2_root, smoke):
-    """|F| = 500, hash commit của run cũ, epochs = 50, smoke = False, có trọng số O, R, R2 và R_s dùng để chọn."""
-    from src.data import load_split
-    want_ep = C.SMOKE_EPOCHS if smoke else C.MAIN["epochs"]
-    for exp in EXPS:
-        d = os.path.join(v2_root, exp)
-        sp_path = os.path.join(d, f"split_{exp}.npz")
-        if not os.path.exists(sp_path):
-            stop(f"[{exp}] thiếu {sp_path}: cần output của run_v2 (split và model). Không tạo lại split.")
-        split = load_split(sp_path)
-        if len(split.F_ids) != C.V2_N_F:
-            stop(f"[{exp}] |F| = {len(split.F_ids)} khác {C.V2_N_F}")
-        commits = set()
-        need = ["O", "R", "R2"] + [f"Rs_{C.V3_RS_VARIANT}_s{k}" for k in C.V3_SEEDS]
-        for rid in need:
-            rd = os.path.join(d, "runs", rid)
-            if not os.path.exists(os.path.join(rd, "DONE")):
-                stop(f"[{exp}] thiếu run {rid} của v2 (chưa DONE). Không train lại O.")
-            if rid in ("O", "R", "R2") and not os.path.exists(os.path.join(rd, "model.pt")):
-                stop(f"[{exp}] thiếu trọng số {rid}/model.pt. Dừng, không train lại.")
-            lg = json.load(open(os.path.join(rd, "log.json")))
-            if lg["hparams"]["epochs"] != want_ep or bool(lg.get("smoke", False)) != smoke:
-                stop(f"[{exp}] run {rid}: epochs={lg['hparams']['epochs']}, smoke={lg.get('smoke')} "
-                     f"(cần epochs={want_ep}, smoke={smoke})")
-            commits.add(lg["commit"])
-        print(f"[{exp}] |F|={len(split.F_ids)}; commit của run v2: {sorted(commits)}; "
-              f"epochs={want_ep}, smoke={smoke}")
-        if len(commits) > 1 or any(c.endswith("+dirty") or c == "unknown" for c in commits):
-            print(f"  CẢNH BÁO [{exp}]: run v2 đến từ nhiều commit hoặc code chưa commit.")
-        if not os.path.exists(os.path.join(d, "scores.csv")):
-            stop(f"[{exp}] thiếu scores.csv của v2 (chạy stage 6 của run_v2).")
+def marked(d, name):
+    return os.path.exists(os.path.join(d, f"DONE_{name}"))
+
+
+def gpu_name(device):
+    import torch
+    return torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
 
 
 # ============================================================================
-# Ngữ cảnh
+# Dữ liệu cố định của một dataset
 # ============================================================================
-class Env3:
-    def __init__(self, v2_root, root, smoke, force, quota, extras, need_gpu=True):
-        self.v2_root, self.root, self.smoke, self.force, self.quota, self.extras = v2_root, root, smoke, force, quota, extras
-        self.v2env = None
-        self.ctxs = {}
-        self.need_gpu = need_gpu
-        self.method_secs = {}
-
-    def exp(self, exp):
-        import torch
-        from run_v2 import Env
-        if exp in self.ctxs:
-            return self.ctxs[exp]
-        if self.v2env is None:
-            self.v2env = Env(self.v2_root, self.smoke, self.force, self.quota)
-        c2 = self.v2env.exp(exp)                           # split và dữ liệu của v2 (không tạo lại split)
-        d3 = os.path.join(self.root, exp)
-        os.makedirs(d3, exist_ok=True)
-        split, dev = c2.split, self.v2env.device
-        ids = retain_eval_ids(d3, split, C.V3_SMOKE_EVAL_N if self.smoke else C.V3_RETAIN_EVAL_N)
-        ctx = SimpleNamespace(
-            exp=exp, dir=d3, v2_dir=c2.dir, data=c2.data, split=split, device=dev, smoke=self.smoke,
-            O_path=os.path.join(c2.dir, "runs", "O", "model.pt"),
-            retain_ids_t=torch.as_tensor(split.D_r_ids, device=dev),
-            retain_eval_ids_t=torch.as_tensor(ids, device=dev),
-            eval_n_test=C.V3_SMOKE_EVAL_N if self.smoke else int(c2.data.Xte.shape[0]))
-        self.ctxs = {exp: ctx}                              # chỉ giữ một thí nghiệm trên GPU
-        return ctx
+def fixed_indices(d, split, n_test):
+    """retain_eval (10,000 từ D \\ F), mia_test_idx (500 từ test, không giao với test dùng cho TA), mia_retain_idx (500 từ
+    D \\ F, không giao với retain_eval để RA không chứa mẫu huấn luyện MIA), ta_idx (phần test còn lại)."""
+    ss = C.SPLIT_SEED
+    p = os.path.join(d, "retain_eval.npy")
+    if not os.path.exists(p):
+        rng = np.random.default_rng(np.random.SeedSequence([ss, 77]))
+        np.save(p, np.sort(rng.choice(split.D_r_ids, size=C.V3_RETAIN_EVAL_N, replace=False)))
+        rng = np.random.default_rng(np.random.SeedSequence([ss, 91]))
+        mt = np.sort(rng.choice(n_test, size=C.V3_MIA_N, replace=False))
+        np.save(os.path.join(d, "mia_test_idx.npy"), mt)
+        np.save(os.path.join(d, "ta_idx.npy"), np.setdiff1d(np.arange(n_test), mt))
+        rest = np.setdiff1d(split.D_r_ids, np.load(p))
+        rng = np.random.default_rng(np.random.SeedSequence([ss, 92]))
+        np.save(os.path.join(d, "mia_retain_idx.npy"), np.sort(rng.choice(rest, size=C.V3_MIA_N, replace=False)))
+    return {k: np.load(os.path.join(d, f"{k}.npy")) for k in ("retain_eval", "mia_test_idx", "ta_idx", "mia_retain_idx")}
 
 
-def retain_eval_ids(d3, split, n):
-    """10,000 mẫu cố định lấy ngẫu nhiên từ D \\ F (retain_eval.npy; split_seed = 0)."""
-    p = os.path.join(d3, "retain_eval.npy")
-    if os.path.exists(p):
-        ids = np.load(p)
-        assert len(ids) == n and np.isin(ids, split.D_r_ids).all() and np.intersect1d(ids, split.F_ids).size == 0
-        return ids
-    rng = np.random.default_rng(np.random.SeedSequence([C.SPLIT_SEED, 77]))
-    ids = np.sort(rng.choice(split.D_r_ids, size=n, replace=False))
-    np.save(p, ids)
-    return ids
-
-
-def ensure_selection(env, exp):
-    import pandas as pd
-    d3 = os.path.join(env.root, exp)
-    os.makedirs(d3, exist_ok=True)
-    if os.path.exists(os.path.join(d3, "selection.npz")):
-        return
-    df = pd.read_csv(os.path.join(env.v2_root, exp, "scores.csv"))
-    check_scores_columns(df)
-    masks, info = make_selection(df, env.extras)
-    save_selection(d3, masks, info)
-    shutil.copy2(os.path.join(env.v2_root, exp, "scores.csv"), os.path.join(d3, "scores.csv"))
-    banner(f"[{exp}] chọn tập unlearn (θ trên F_cal, báo cáo trên F_test)")
-    print(f"  nhãn đáp án (s_main >= {C.V3_NEED_TAU}): {info['label']}")
-    for sid in strategy_ids(env.extras)[1]:
-        i = info[sid]
-        if "theta" in i:
-            print(f"  {sid}: θ={i['theta']:.5g}, BA cal {i['ba_cal']:.3f}, BA test {i['ba_test']:.3f}, "
-                  f"|U|={i['n_selected']} (F_test: {i['n_selected_test']})")
-
-
-def ensure_reference(env, ctx):
-    """Đánh giá O, R, R2 bằng đúng hàm đánh giá của unlearn (để so sánh nhất quán); đối chiếu logits với v2."""
-    p = os.path.join(ctx.dir, "reference.npz")
-    if os.path.exists(p):
-        return
-    from src.unlearn import eval_model, load_model
-    banner(f"[{ctx.exp}] đánh giá tham chiếu O, R, R2")
-    ev = []
-    for rid in ("O", "R", "R2"):
-        m = load_model(os.path.join(ctx.v2_dir, "runs", rid, "model.pt"), ctx.device)
-        e = eval_model(m, ctx)
-        old = np.load(os.path.join(ctx.v2_dir, "runs", rid, "logits_F.npy"))
-        diff = float(np.abs(old - e["logits_F"]).max())
-        print(f"  {rid}: test acc {e['test_acc']:.4f}, retain acc {e['retain_acc']:.4f}; "
-              f"|logits_F - logits_F của v2|max = {diff:.2e}")
-        if diff > 5e-2:
-            stop(f"[{ctx.exp}] logits tái tạo của {rid} lệch v2 ({diff:.3g}): trọng số, dữ liệu hoặc chuẩn hoá không khớp.")
-        ev.append(e)
-        del m
-    np.savez(p, logits_F=np.stack([e["logits_F"] for e in ev]), test_loss=np.stack([e["test_loss"] for e in ev]),
-             test_acc=np.array([e["test_acc"] for e in ev]), retain_acc=np.array([e["retain_acc"] for e in ev]))
-
-
-def prepare(env, exp):
-    ensure_selection(env, exp)
-    ctx = env.exp(exp)
-    ensure_reference(env, ctx)
+def make_ctx(env, exp):
+    import torch
+    c2 = env.v2.exp(exp)
+    split, dev = c2.split, env.v2.device
+    d = os.path.join(env.out, exp)
+    ix = fixed_indices(d, split, int(c2.data.Xte.shape[0]))
+    assert np.intersect1d(ix["mia_test_idx"], ix["ta_idx"]).size == 0
+    assert np.intersect1d(ix["mia_retain_idx"], ix["retain_eval"]).size == 0
+    np.save(os.path.join(d, "mia_test_labels.npy"), c2.data.yte[torch.as_tensor(ix["mia_test_idx"], device=dev)].cpu().numpy())
+    T = lambda a: torch.as_tensor(a, device=dev)                                              # noqa: E731
+    ctx = Ctx()
+    ctx.exp, ctx.dir, ctx.data, ctx.split, ctx.device, ctx.smoke = exp, d, c2.data, split, dev, False
+    ctx.v2ctx = c2
+    ctx.O_path = os.path.join(d, "runs", "O", "model.pt")
+    ctx.retain_ids_t = T(split.D_r_ids)
+    ctx.retain_eval_ids_t, ctx.ta_idx_t = T(ix["retain_eval"]), T(ix["ta_idx"])
+    ctx.mia_test_idx_t, ctx.mia_retain_idx_t = T(ix["mia_test_idx"]), T(ix["mia_retain_idx"])
     return ctx
 
 
 # ============================================================================
-# Siêu tham số
+# Reuse (chỉ khi commit, split và seed khớp hoàn toàn)
 # ============================================================================
-def load_frozen(root):
-    p = os.path.join(root, "hparams_v3.json")
-    if not os.path.exists(p):
-        stop("Chưa có hparams_v3.json. Chạy stage 1 (pilot), chọn siêu tham số theo utility rồi "
-             "`python run_v3.py --freeze [--p2-margin 0.10]` trước khi chạy stage 2.", 3)
-    return json.load(open(p))
+def _commit_ok(c, commit):
+    return c == commit and not c.endswith("+dirty") and c != "unknown"
 
 
-def freeze(root, p2_margin, force):
-    cand = os.path.join(root, "hparams_candidate.json")
-    if not os.path.exists(cand):
-        stop("Chưa có hparams_candidate.json (chạy stage 1).", 3)
-    hp = json.load(open(cand))
-    miss = [m for m in C.V3_METHODS if m not in hp]
-    if miss:
-        stop(f"Chưa pilot cho {miss}.", 3)
-    out = os.path.join(root, "hparams_v3.json")
-    if os.path.exists(out) and not force:
-        stop("hparams_v3.json đã tồn tại: siêu tham số chỉ được chỉnh một lần. Dùng --force chỉ khi cố ý.", 3)
+def try_reuse_train(reuse, d, exp, spec, split, n_expected, commit):
+    src = os.path.join(reuse, exp)
+    rd = os.path.join(src, "runs", spec.run_id)
+    dst = os.path.join(d, "runs", spec.run_id)
+    if os.path.exists(os.path.join(dst, "DONE")) or not os.path.exists(os.path.join(rd, "DONE")):
+        return False
+    try:
+        lg = json.load(open(os.path.join(rd, "log.json")))
+        z = np.load(os.path.join(src, f"split_{exp}.npz"))
+        seed = C.MAIN_RUNS[spec.run_id][1] if spec.kind == "main" else spec.seed
+        ok = (_commit_ok(lg["commit"], commit) and lg["hparams"]["epochs"] == spec.epochs and not lg.get("smoke")
+              and not lg.get("dev") and lg["seed"] == seed and lg["n_train"] == n_expected
+              and np.array_equal(z["F_ids"], split.F_ids) and np.array_equal(z["train_label"], split.train_label)
+              and int(z["split_seed"]) == C.SPLIT_SEED)
+    except Exception:
+        ok = False
+    if ok:
+        shutil.copytree(rd, dst, dirs_exist_ok=True)
+        print(f"  [reuse] {exp}/{spec.run_id}")
+    return ok
+
+
+def try_reuse_unlearn(reuse, d, exp, method, sid, mask, hp, commit):
+    rd = os.path.join(reuse, exp, "unlearn", method, sid)
+    dst = os.path.join(d, "unlearn", method, sid)
+    if os.path.exists(os.path.join(dst, "DONE")) or not os.path.exists(os.path.join(rd, "DONE")):
+        return False
+    try:
+        lg = json.load(open(os.path.join(rd, "log.json")))
+        ok = (_commit_ok(lg["commit"], commit) and lg["hp"] == hp and not lg.get("dev")
+              and np.array_equal(np.load(os.path.join(rd, "forget_mask.npy")), mask))
+    except Exception:
+        ok = False
+    if ok:
+        shutil.copytree(rd, dst, dirs_exist_ok=True)
+        print(f"  [reuse] {exp}/{method}/{sid}")
+    return ok
+
+
+# ============================================================================
+# Huấn luyện, điểm, chọn, tham chiếu
+# ============================================================================
+def train_specs():
+    from src.runs_v2 import exp_specs, rs_run_id
+    want = {"O", "R", "R2"} | {rs_run_id("rand", 0.2, s) for s in C.V3_SEEDS}
+    return [s for s in exp_specs() if s.run_id in want]
+
+
+def train_stage(env, ctx, reuse, commit):
+    import run_v2
+    from src.runs_v2 import subset_size
+    for spec in train_specs():
+        n = (len(ctx.split.D_all_ids) if spec.run_id == "O" else len(ctx.split.D_r_ids)) if spec.kind == "main" \
+            else subset_size(spec.frac, len(ctx.split.D_r_ids))
+        if reuse and try_reuse_train(reuse, ctx.dir, ctx.exp, spec, ctx.split, n, commit):
+            continue
+        if os.path.exists(os.path.join(ctx.dir, "runs", spec.run_id, "DONE")):
+            print(f"- [{ctx.exp}] {spec.run_id}: đã có DONE, bỏ qua")
+            continue
+        env.budget.before("train_" + spec.kind)
+        t0 = time.time()
+        run_v2.execute_run(spec, env.v2, ctx.v2ctx)
+        env.budget.after("train_" + spec.kind, time.time() - t0)
+
+
+def measure_infer(model, ctx, reps=5):
+    """Thời gian suy luận fp32 của ResNet-18 trên 500 mẫu F (cùng kiến trúc cho O và R_s)."""
+    import torch
+    from src.data import predict
+    sync = torch.cuda.synchronize if ctx.device.type == "cuda" else (lambda: None)
+    x = ctx.data.X[ctx.data.F_ids]
+    predict(model, ctx.data, x)
+    ts = []
+    for _ in range(reps):
+        sync()
+        t = time.perf_counter()
+        predict(model, ctx.data, x)
+        sync()
+        ts.append(time.perf_counter() - t)
+    return float(np.median(ts))
+
+
+def quality_flags(ctx, logs):
+    from scipy.stats import spearmanr
+    from src.scores import kl_full, load_logits_F
+    fl = []
+    exp, thr = ctx.exp, C.V3_FLAG_MIN_TEST_ACC[ctx.exp]
+    for r in ("O", "R", "R2"):
+        if logs[r]["test_acc"] < thr:
+            fl.append(f"[{exp}] test acc của {r} = {logs[r]['test_acc']:.4f} thấp hơn ngưỡng cờ {thr} (ngưỡng của code)")
+    if abs(logs["R"]["test_acc"] - logs["R2"]["test_acc"]) * 100 > C.V3_FLAG_ACC_DIFF:
+        fl.append(f"[{exp}] test acc của R và R2 lệch {abs(logs['R']['test_acc'] - logs['R2']['test_acc']) * 100:.2f} điểm "
+                  f"(> {C.V3_FLAG_ACC_DIFF})")
+    O, R, R2 = (load_logits_F(ctx.dir, r) for r in ("O", "R", "R2"))
+    rho = float(spearmanr(kl_full(R, O), kl_full(R2, O))[0])
+    if rho < C.V2_CEIL_SPEARMAN_MIN:
+        fl.append(f"[{exp}] trần nhiễu Spearman(KL(R||O), KL(R2||O)) = {rho:.3f} < {C.V2_CEIL_SPEARMAN_MIN}: nhãn đáp án nhiễu")
+    return fl
+
+
+def scores_stage(env, ctx, extras):
+    """scores.csv, selection, reference.npz, timing_ref.json."""
+    import pandas as pd
+    from src.scores_v2 import build_scores_v2, save_scores_v2
+    from src.unlearn import eval_model, load_model
     from src.train import get_commit
-    json.dump(dict(hp=hp, p2_margin=p2_margin, commit=get_commit()), open(out, "w"), indent=1)
-    print(f"đã chốt {out}\n  siêu tham số: {json.dumps(hp)}\n  biên P2: {p2_margin}")
+    d = ctx.dir
+    df, meta = build_scores_v2(d, ctx.split)
+    save_scores_v2(d, df, meta)
+    check_scores_columns(df)
+    masks, info = make_selection(df, extras)
+    save_selection(d, masks, info)
+    banner(f"[{ctx.exp}] chọn tập unlearn (θ trên F_cal, báo cáo trên F_test)")
+    print(f"  nhãn đáp án (s_main >= {C.V3_NEED_TAU}): {info['label']}")
+    for sid in strategy_ids(extras)[1]:
+        i = info[sid]
+        if "theta" in i:
+            print(f"  {sid}: θ={i['theta']:.5g}, BA cal {i['ba_cal']:.3f}, BA test {i['ba_test']:.3f}, |U|={i['n_selected']} "
+                  f"(F_test: {i['n_selected_test']})")
+    ev, logs = [], {}
+    for rid in ("O", "R", "R2"):
+        m = load_model(os.path.join(d, "runs", rid, "model.pt"), ctx.device)
+        e = eval_model(m, ctx)
+        old = np.load(os.path.join(d, "runs", rid, "logits_F.npy"))
+        diff = float(np.abs(old - e["logits_F"]).max())
+        print(f"  tham chiếu {rid}: TA {e['test_acc']:.4f}, RA {e['retain_acc']:.4f}; |logits_F - logits_F lúc train|max = {diff:.2e}")
+        if diff > 5e-2:
+            raise AssertionError(f"logits tái tạo của {rid} lệch lúc train ({diff:.3g}): trọng số, dữ liệu hoặc chuẩn hoá không khớp")
+        ev.append(e)
+        logs[rid] = json.load(open(os.path.join(d, "runs", rid, "log.json")))
+        if rid == "O":
+            t_o = measure_infer(m, ctx)
+            t_rs = measure_infer(m, ctx)                    # R_s cùng kiến trúc ResNet-18
+        del m
+    np.savez(os.path.join(d, "reference.npz"), logits_F=np.stack([e["logits_F"] for e in ev]),
+             logits_mia_test=np.stack([e["logits_mia_test"] for e in ev]),
+             logits_mia_retain=np.stack([e["logits_mia_retain"] for e in ev]),
+             test_acc=np.array([e["test_acc"] for e in ev]), retain_acc=np.array([e["retain_acc"] for e in ev]))
+    runs = {}
+    train_rs = {}
+    for spec in train_specs():
+        lg = json.load(open(os.path.join(d, "runs", spec.run_id, "log.json")))
+        seed = C.MAIN_RUNS[spec.run_id][1] if spec.kind == "main" else spec.seed
+        runs[spec.run_id] = dict(seed=seed, epochs=lg["hparams"]["epochs"], seconds=lg["train_seconds"],
+                                 gpu=lg.get("gpu", ""), commit=lg["commit"])
+        if spec.kind == "rs":
+            train_rs[spec.seed] = lg["train_seconds"]
+    json.dump(dict(train_R=logs["R"]["train_seconds"], train_runs=runs, train_rs=train_rs, infer_O=t_o, infer_Rs=t_rs,
+                   gpu=gpu_name(ctx.device), commit=get_commit()), open(os.path.join(d, "timing_ref.json"), "w"), indent=1)
+    flags = quality_flags(ctx, logs)
+    json.dump(flags, open(os.path.join(d, "flags.json"), "w"), indent=1, ensure_ascii=False)
+    for f in flags:
+        print("  CỜ:", f)
 
 
 # ============================================================================
-# Một run unlearn
+# Unlearn
 # ============================================================================
-def seed_of(sid):
-    return int(sid.rsplit("_k", 1)[1]) if "_k" in sid else 0
-
-
-def execute(env, ctx, method, sid, hp, out_dir=None, mask=None):
+def execute_unlearn(env, ctx, method, sid, hp, masks, reuse, commit):
     from src.train import get_commit
     from src.unlearn import run_unlearn
-    d = out_dir or os.path.join(ctx.dir, method, sid)
+    mask = masks[sid]
+    d = os.path.join(ctx.dir, "unlearn", method, sid)
     if os.path.exists(os.path.join(d, "DONE")):
-        print(f"- [{ctx.exp}/{method}] {sid}: đã có DONE, bỏ qua")
         return
-    mask = load_selection(ctx.dir)[sid] if mask is None else mask
+    if reuse and try_reuse_unlearn(reuse, ctx.dir, ctx.exp, method, sid, mask, hp, commit):
+        return
+    env.budget.before("unlearn_" + method)
     os.makedirs(d, exist_ok=True)
-    banner(f"[{ctx.exp}/{method}] {sid}: |U|={int(mask.sum())} (F_test: {int((mask & (ctx.split.split == 1)).sum())})"
-           + (" [SMOKE]" if env.smoke else ""))
+    banner(f"[{ctx.exp}/{method}] {sid}: |U|={int(mask.sum())} (F_test: {int((mask & (ctx.split.split == 1)).sum())})")
+    seed = int(sid.rsplit("_k", 1)[1]) if "_k" in sid else 0
+    t0 = time.time()
     try:
-        steps = C.V3_SMOKE_STEPS if env.smoke else None
-        res = run_unlearn(method, hp, ctx, mask, seed_of(sid), steps=steps, every=1 if env.smoke else None)
-        np.savez(os.path.join(d, "ckpts.npz"), **{k: res[k] for k in
-                 ("steps", "test_acc", "retain_acc", "mia_sel", "mia_unsel", "logits_F", "loss")})
-        json.dump(dict(method=method, strategy=sid, exp=ctx.exp, n_forget=int(mask.sum()), hp=hp,
-                       seconds=res["seconds"], stop_reason=res["stop_reason"], n_ckpt=len(res["steps"]) - 1,
-                       commit=get_commit(), smoke=env.smoke, extra=res["extra"]),
-                  open(os.path.join(d, "log.json"), "w"), indent=1)
+        res = run_unlearn(method, hp, ctx, mask, seed, steps=env.dev_steps, every=env.dev_every)
+        np.savez(os.path.join(d, "ckpts.npz"), **{k: res[k] for k in (
+            "steps", "test_acc", "retain_acc", "logits_F", "logits_mia_test", "logits_mia_retain", "loss", "train_seconds_cum")})
+        np.save(os.path.join(d, "forget_mask.npy"), mask)
+        json.dump(dict(method=method, strategy=sid, exp=ctx.exp, n_forget=int(mask.sum()), hp=hp, seconds=res["seconds"],
+                       stop_reason=res["stop_reason"], n_ckpt=len(res["steps"]) - 1, commit=get_commit(), dev=C.DEV,
+                       gpu=gpu_name(ctx.device), extra=res["extra"]), open(os.path.join(d, "log.json"), "w"), indent=1)
         open(os.path.join(d, "DONE"), "w").close()
     except Exception:
         open(os.path.join(d, "FAILED.txt"), "w").write(traceback.format_exc())
-        print(f"run {sid} LỖI, xem {d}/FAILED.txt. Dừng và báo, không tự đổi thiết kế.")
+        print(f"run {sid} LỖI, xem {d}/FAILED.txt")
         raise
+    env.budget.after("unlearn_" + method, time.time() - t0)
     drop = (res["test_acc"][0] - res["test_acc"][-1]) * 100
-    print(f"  xong {sid}: {len(res['steps']) - 1} checkpoint, dừng vì {res['stop_reason']}, "
-          f"test acc giảm {drop:.2f} điểm, {res['seconds']:.0f}s", flush=True)
-    if method not in env.method_secs and not env.smoke:
+    print(f"  xong {sid}: {len(res['steps']) - 1} checkpoint, dừng vì {res['stop_reason']}, TA giảm {drop:.2f} điểm, "
+          f"{res['seconds']:.0f}s (train, loại eval)", flush=True)
+    if method not in env.method_secs and not C.DEV:
         env.method_secs[method] = res["seconds"]
         print_estimate(env, method)
 
 
 def print_estimate(env, method):
     from src.evaluate_v3 import run_done
-    left = lambda m: sum(1 for e in EXPS for s in sum(strategy_ids(env.extras), [])              # noqa: E731
-                         if not run_done(env.root, e, m, s))
+    left = lambda m: sum(1 for e in env.datasets for s in sum(strategy_ids(env.extras), [])             # noqa: E731
+                         if not run_done(env.out, e, m, s))
     known = sum(env.method_secs[m] * left(m) for m in env.method_secs)
     unknown = [m for m in C.V3_METHODS if m not in env.method_secs]
-    rough = bool(unknown)
     if unknown:
-        mean = float(np.mean(list(env.method_secs.values())))
-        known += sum(mean * left(m) for m in unknown)
+        known += sum(float(np.mean(list(env.method_secs.values()))) * left(m) for m in unknown)
     h = known / 3600
-    print(f"[ước lượng] run đầu tiên của {method} mất {env.method_secs[method]:.0f}s. Còn "
-          f"{sum(left(m) for m in C.V3_METHODS)} run: ~{h:.2f} giờ GPU "
-          f"({'thô: chưa đo ' + ', '.join(unknown) + '; ' if rough else ''}dùng thời gian run vừa đo). "
-          f"Quota đang đặt {env.quota:.1f} giờ, 1 phiên ~{C.SESSION_LIMIT_HOURS:.0f} giờ -> "
-          f"{'VƯỢT quota: giảm theo thứ tự trong mục 7 của spec (1 seed R_s, rồi chỉ dataset A), ghi rõ' if h > env.quota else 'trong quota'}.",
+    print(f"[ước lượng] run unlearn đầu tiên của {method}: {env.method_secs[method]:.0f}s. Còn "
+          f"{sum(left(m) for m in C.V3_METHODS)} run unlearn: ~{h:.2f} giờ GPU "
+          f"({'thô: chưa đo ' + ', '.join(unknown) + '; ' if unknown else ''}chưa tính eval). "
+          f"Quota đặt {env.quota:.1f} giờ, 1 phiên ~{C.SESSION_LIMIT_HOURS:.0f} giờ -> {'VƯỢT quota' if h > env.quota else 'trong quota'}. "
+          "Spec mục 7: nếu không đủ, giảm theo thứ tự (1 seed R_s, rồi chỉ dataset A) và ghi rõ; đừng bỏ ô sau khi thấy kết quả.",
           flush=True)
 
 
-# ============================================================================
-# Stage
-# ============================================================================
-def pilot(env, methods, overrides):
-    """Stage 1: pilot ALL từng phương pháp trên A. Chỉnh siêu tham số CHỈ theo utility, không theo KL."""
-    from src.evaluate_v3 import ExpData, load_run  # noqa: F401
-    from src.scores import kl_full
-    ctx = prepare(env, "A")
-    cand_p = os.path.join(env.root, "hparams_candidate.json")
-    cand = json.load(open(cand_p)) if os.path.exists(cand_p) else {}
-    mask = np.ones(C.V2_N_F, bool)
-    ref = np.load(os.path.join(ctx.dir, "reference.npz"))
-    R = ref["logits_F"][1].astype(np.float64)
-    test = ctx.split.split == 1
-    for m in methods:
-        hp = {**C.V3_HP_DEFAULTS[m], **overrides.get(m, {})}
-        tag = hashlib.md5(json.dumps(hp, sort_keys=True).encode()).hexdigest()[:8]
-        d = os.path.join(ctx.dir, "pilot", f"{m}__{tag}")
-        execute(env, ctx, m, "ALL", hp, out_dir=d, mask=mask)
-        z = np.load(os.path.join(d, "ckpts.npz"))
-        banner(f"pilot ALL {m} (siêu tham số {json.dumps(hp)}, thư mục {os.path.relpath(d, env.root)})")
-        print("  Chỉnh CHỈ theo utility (tốc độ giảm retain acc, độ ổn định loss) và tiêu chí hội tụ của phương pháp; "
-              "KL chỉ để kiểm tra giảm so với U = O.")
-        print(f"  {'bước':>5} {'test acc':>9} {'giảm test':>10} {'retain acc':>11} {'giảm retain':>12} {'loss':>9} {'KL(R||U) F_test':>16}")
-        for c in range(len(z["steps"])):
-            kl = kl_full(R, z["logits_F"][c].astype(np.float64))[test].mean()
-            print(f"  {int(z['steps'][c]):>5} {z['test_acc'][c]:>9.4f} {(z['test_acc'][0] - z['test_acc'][c]) * 100:>10.2f} "
-                  f"{z['retain_acc'][c]:>11.4f} {(z['retain_acc'][0] - z['retain_acc'][c]) * 100:>12.2f} "
-                  f"{z['loss'][c]:>9.4f} {kl:>16.4f}")
-        cand[m] = hp
-        json.dump(cand, open(cand_p, "w"), indent=1)
-    print("\nĐã cập nhật hparams_candidate.json. Hài lòng thì chạy: python run_v3.py --freeze [--p2-margin 0.10]")
-
-
-def run_cell(env, exp, method, hp, phases):
+def unlearn_stage(env, ctx, hp_all, reuse, commit, first_cell):
     from src.evaluate_v3 import cell_gate
-    ctx = prepare(env, exp)
+    from src.select_v3 import load_selection
+    masks = load_selection(ctx.dir)
     p1, p2, ex = strategy_ids(env.extras)
-    if 1 in phases:
+    for method in C.V3_METHODS:
+        if marked(ctx.dir, f"unlearn_{method}"):
+            continue
+        hp = hp_all[method]
         for sid in p1:
-            execute(env, ctx, method, sid, hp)
-        ok, msg = cell_gate(env.root, exp, method)
-        print(("[cổng đạt] " if ok else "[cổng KHÔNG đạt] ") + msg)
-        if not ok and not env.smoke:
-            print("\nORACLE kém RAND (hoặc chưa đạt δ): dừng và báo, chưa chạy pha 2. Chỉ --force sau khi đã quyết định.")
-            if not env.force:
-                sys.exit(3)
-    if 2 in phases:
+            execute_unlearn(env, ctx, method, sid, hp, masks, reuse, commit)
+        if (ctx.exp, method) == first_cell:
+            ok, msg = cell_gate(env.out, ctx.exp, method)
+            print(("[kiểm tra ô đầu tiên] " if ok else "[CỜ ô đầu tiên] ") + msg)
         for sid in p2 + ex:
-            execute(env, ctx, method, sid, hp)
+            execute_unlearn(env, ctx, method, sid, hp, masks, reuse, commit)
+        mark(ctx.dir, f"unlearn_{method}")
 
 
-STAGE_CELLS = {2: [("A", "neggrad", (1,))], 3: [("A", "neggrad", (2,))],
-               4: [("A", "salun", (1, 2)), ("A", "scrub", (1, 2))],
-               5: [("B", m, (1, 2)) for m in C.V3_METHODS]}
+# ============================================================================
+# Từng dataset, preflight, toàn pipeline
+# ============================================================================
+def run_dataset(env, exp, hp_all, reuse, commit, first_cell):
+    from tests_v2 import check_split_v2
+    os.makedirs(os.path.join(env.out, exp), exist_ok=True)
+    banner(f"dataset {exp}")
+    c2 = env.v2.exp(exp)                                           # tạo hoặc nạp split
+    check_split_v2(c2.split, exp)                                  # toàn vẹn: |F|, nhóm, F giao (D \ F) = rỗng, ...
+    ctx = make_ctx(env, exp)
+    d = ctx.dir
+    mark(d, "split")
+    train_stage(env, ctx, reuse, commit)
+    if not marked(d, "main"):
+        mark(d, "main")
+        mark(d, "rs")
+    if not marked(d, "scores"):
+        scores_stage(env, ctx, env.extras)
+        mark(d, "scores")
+    unlearn_stage(env, ctx, hp_all, reuse, commit, first_cell)
 
 
-def run_stage(stage, env):
-    if stage == 6:
-        from src.evaluate_v3 import run_evaluation_v3
-        run_evaluation_v3(env.root, smoke=env.smoke, extras=env.extras)
-        return
-    fr = load_frozen(env.root) if not env.smoke else dict(hp=C.V3_HP_DEFAULTS, p2_margin=C.V3_P2_MARGIN)
-    if stage in (2, 3, 4, 5) and not env.smoke:
-        gate = os.path.join(env.root, "A", "gate_ok_stage2.json")
-        if stage >= 3 and not env.force and not os.path.exists(gate):
-            stop("Chưa qua cổng ORACLE >= RAND của stage 2 (A, NegGrad). Chạy stage 2 trước.", 3)
-    for exp, method, phases in STAGE_CELLS[stage]:
-        banner(f"stage {stage}: {exp} / {method}, pha {list(phases)}")
-        run_cell(env, exp, method, fr["hp"][method], phases)
-        if stage == 2 and not env.smoke:
-            open(os.path.join(env.root, "A", "gate_ok_stage2.json"), "w").write("{}")
-
-
-def stage0(out, v2_dir, force, quota, extras):
-    import tests_v3
-    banner("stage 0a: tests")
+def preflight(env, exp):
+    """Smoke 1 bước: mỗi phương pháp chạy 1 bước unlearn từ mô hình khởi tạo ngẫu nhiên; không giữ kết quả."""
+    import tempfile
     import torch
-    tests_v3.run_all(device=torch.device("cpu") if C.DEV else None)
-    banner("stage 0b: kiểm tra mục 1 trên output v2 thật")
-    if os.path.isdir(os.path.join(v2_dir, "A")):
-        check_inputs(v2_dir, smoke=False)
-    else:
-        print(f"(chưa có output v2 thật ở {v2_dir}: bỏ qua; stage 1-6 sẽ dừng nếu thiếu)")
-    banner("stage 0c: smoke (vài bước, mô hình/dữ liệu smoke của v2), output riêng")
-    v2s = os.path.join(os.path.dirname(v2_dir), "v2_smoke")
-    if not os.path.isdir(os.path.join(v2s, "A")):
-        stop(f"cần output smoke của v2 ở {v2s} (chạy `run_v2.py --stage 0` trước).")
-    check_inputs(v2s, smoke=True)
-    root = os.path.join(out, "v3_smoke")
-    env = Env3(v2s, root, True, force, quota, extras)
-    for exp in EXPS:
-        for method in C.V3_METHODS:
-            run_cell(env, exp, method, C.V3_HP_DEFAULTS[method], (1, 2))
-    run_stage(6, env)
-    tests_v3.check_outputs(root)
-    banner("stage 0 xong: tất cả pass. KẾT QUẢ SMOKE KHÔNG DÙNG LÀM KẾT QUẢ.")
+    from src.model import ResNet18
+    from src.unlearn import run_unlearn
+    banner("preflight: 1 bước mỗi phương pháp (không giữ kết quả)")
+    c2 = env.v2.exp(exp)
+    os.makedirs(os.path.join(env.out, exp), exist_ok=True)
+    ctx = make_ctx(env, exp)
+    tmp = os.path.join(tempfile.mkdtemp(), "O.pt")
+    torch.manual_seed(0)
+    torch.save(ResNet18(num_classes=C.V2_NUM_CLASSES, width=C.MODEL_WIDTH).state_dict(), tmp)
+    ctx.O_path = tmp
+    mask = np.zeros(C.V2_N_F, bool)
+    mask[:64] = True
+    for m in C.V3_METHODS:
+        r = run_unlearn(m, C.V3_HPARAMS[m], ctx, mask, 0, steps=1, every=1)
+        assert r["logits_F"].shape == (2, C.V2_N_F, C.V2_NUM_CLASSES) and np.isfinite(r["logits_F"]).all(), m
+        print(f"  {m}: ok")
+    del c2
 
 
-def resume_from(src, out):
-    if not src:
-        return
-    base = os.path.join(src, "v3") if os.path.isdir(os.path.join(src, "v3")) else src
-    n = 0
-    for dp, dn, fn in os.walk(base):
-        for f in fn:
-            s = os.path.join(dp, f)
-            d = os.path.join(out, "v3", os.path.relpath(s, base))
-            if not os.path.exists(d):
-                os.makedirs(os.path.dirname(d), exist_ok=True)
-                shutil.copy2(s, d)
-                n += 1
-    print(f"resume-from {src}: đã copy {n} file")
+def write_resume(out, why, datasets):
+    from src.evaluate_v3 import run_done
+    lines = ["# RESUME", "", f"Dừng sạch vì: {why}. Run đang chạy đã hoàn tất; kết quả đã ghi trong thư mục này.", "",
+             "Cách tiếp tục: lưu output này thành Kaggle Dataset (Save Version, rồi Add Input) và chạy lại cùng lệnh với "
+             "`--reuse /kaggle/input/<tên>` (và cùng `--out`). Chỉ các run có cùng commit, split, seed, siêu tham số và tập forget "
+             "mới được dùng lại; run khác sẽ train lại.", "", "Việc còn lại:"]
+    for ds in datasets:
+        d = os.path.join(out, ds)
+        for s in ("split", "main", "rs", "scores"):
+            if not marked(d, s):
+                lines.append(f"- [{ds}] chưa xong bước `{s}`")
+        for m in C.V3_METHODS:
+            miss = [sid for sid in sum(strategy_ids(False), []) if not run_done(out, ds, m, sid)]
+            if miss:
+                lines.append(f"- [{ds}/{m}] thiếu {len(miss)} run unlearn: {', '.join(miss[:6])}{'...' if len(miss) > 6 else ''}")
+    open(os.path.join(out, "RESUME.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
 
 
-def main():
+def main_pipeline(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", help="0..6, dải như 2-6, hoặc danh sách như 2,3,6")
-    ap.add_argument("--out", default="/kaggle/working")
-    ap.add_argument("--v2-dir", default="", help="thư mục output v2 (chứa A/ và B/); mặc định <out>/v2")
-    ap.add_argument("--resume-from", default="")
-    ap.add_argument("--force", action="store_true")
-    ap.add_argument("--freeze", action="store_true", help="chốt hparams_candidate.json và biên P2")
-    ap.add_argument("--p2-margin", type=float, default=C.V3_P2_MARGIN)
-    ap.add_argument("--methods", nargs="*", default=list(C.V3_METHODS), help="stage 1: phương pháp cần pilot")
-    ap.add_argument("--hp", nargs="*", help="ghi đè siêu tham số cho pilot, ví dụ neggrad.lr=3e-4")
+    ap.add_argument("--exp", default="v3")
+    ap.add_argument("--datasets", default="A,B")
+    ap.add_argument("--out", default="/kaggle/working/v3")
+    ap.add_argument("--time-budget-hours", type=float, default=None)
+    ap.add_argument("--reuse", default="")
+    ap.add_argument("--p2-margin", type=float, default=C.V3_P2_MARGIN, help="biên P2 (đề xuất 0.10; chốt trước khi chạy)")
     ap.add_argument("--extras", action="store_true", help="thêm chiến lược phụ top-m (không thuộc 15 run chính)")
-    ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--gpu-quota-hours", type=float, default=C.DEFAULT_GPU_QUOTA_HOURS)
-    a = ap.parse_args()
+    ap.add_argument("--dev-epochs", type=int, default=0, help="CHỈ MU_DEV: số epoch train")
+    ap.add_argument("--dev-steps", type=int, default=0, help="CHỈ MU_DEV: số bước unlearn")
+    a = ap.parse_args(argv)
+    if (a.dev_epochs or a.dev_steps) and not C.DEV:
+        raise SystemExit("--dev-epochs/--dev-steps chỉ dùng với MU_DEV=1 (không dùng cho kết quả thật)")
+    datasets = [x.strip() for x in a.datasets.split(",") if x.strip()]
     out = a.out
-    if C.DEV:
+    if C.DEV and os.path.basename(out.rstrip("/")) != "dev":
         print("!!! MU_DEV=1: dữ liệu giả, mạng hẹp, chỉ kiểm tra pipeline !!!")
-        if os.path.basename(out.rstrip("/")) != "dev":
-            out = os.path.join(out, "dev")
-    v2_dir = a.v2_dir or os.path.join(out, "v2")
-    root = os.path.join(out, "v3_smoke" if a.smoke else "v3")
-    resume_from(a.resume_from, out)
-    if a.freeze:
-        freeze(os.path.join(out, "v3"), a.p2_margin, a.force)
-        return
-    if a.stage is None:
-        raise SystemExit("cần --stage hoặc --freeze")
-    stages = parse_stages(a.stage)
-    print(f"SMOKE = {bool(a.smoke) or stages == [0]} (smoke chỉ để kiểm tra pipeline, không dùng làm kết quả)", flush=True)
-    if stages == [0]:
-        stage0(out, v2_dir, a.force, a.gpu_quota_hours, a.extras)
-        return
-    v2_use = os.path.join(os.path.dirname(v2_dir), "v2_smoke") if a.smoke else v2_dir
-    if stages != [6]:
-        check_inputs(v2_use, a.smoke)
-    env = Env3(v2_use, root, a.smoke, a.force, a.gpu_quota_hours, a.extras, need_gpu=stages != [6])
-    overrides = parse_hp(a.hp)
-    for st in stages:
-        if st == 1:
-            pilot(env, a.methods, overrides)
-        else:
-            run_stage(st, env)
+        out = os.path.join(out, "dev")
+    os.makedirs(out, exist_ok=True)
+    from run_v2 import Env, get_device
+    from src.train import get_commit
+    commit = get_commit()
+    print(f"SMOKE = False (v3 chạy thật; chỉ kiểm tra preflight 1 bước ở đầu). commit = {commit}", flush=True)
+    env = SimpleNamespace(out=out, datasets=datasets, extras=a.extras, quota=a.gpu_quota_hours, method_secs={},
+                          budget=Budget(a.time_budget_hours), dev_steps=a.dev_steps or None,
+                          dev_every=max(1, a.dev_steps // 4) if a.dev_steps else None)
+    env.v2 = Env(out, False, False, a.gpu_quota_hours)
+    env.v2.no_estimate = True
+    if a.dev_epochs:
+        env.v2.epochs_override = a.dev_epochs
+    hp_all = {m: dict(C.V3_HPARAMS[m]) for m in C.V3_METHODS}
+    json.dump(dict(hp=hp_all, p2_margin=a.p2_margin, source=HP_SOURCE, commit=commit, gpu=gpu_name(get_device()),
+                   ckpt_every=C.V3_CKPT_EVERY, max_ckpt=C.V3_MAX_CKPT, deltas=C.V3_DELTAS),
+              open(os.path.join(out, "hparams.json"), "w"), indent=1, ensure_ascii=False)
+    import tests_v3
+    tests_v3.run_all(device=None)
+    reuse = a.reuse or None
+    failures, stopped, flags = [], [], []
+    first_cell = (datasets[0], C.V3_METHODS[0])
+    status = "xong"
+    try:
+        preflight(env, datasets[0])
+        for ds in datasets:
+            try:
+                run_dataset(env, ds, hp_all, reuse, commit, first_cell)
+            except OutOfTime:
+                raise
+            except (SystemExit, AssertionError) as e:           # lỗi toàn vẹn dữ liệu: dừng dataset này, chạy tiếp dataset còn lại
+                msg = f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}"
+                open(os.path.join(out, f"STOPPED_{ds}.txt"), "w", encoding="utf-8").write(msg)
+                stopped.append(ds)
+                print(f"\nDỪNG dataset {ds} (lỗi toàn vẹn dữ liệu), xem STOPPED_{ds}.txt; chạy tiếp dataset còn lại.", flush=True)
+            except Exception:
+                open(os.path.join(out, f"FAILED_{ds}.txt"), "w", encoding="utf-8").write(traceback.format_exc())
+                failures.append(ds)
+                print(f"\nLỖI dataset {ds}, xem FAILED_{ds}.txt; chạy tiếp dataset còn lại.", flush=True)
+    except OutOfTime as e:
+        status = f"hết ngân sách thời gian ({a.time_budget_hours} giờ), không bắt đầu thêm run `{e}`"
+        write_resume(out, status, datasets)
+        print("\n" + status + ". Đã ghi RESUME.md.", flush=True)
+    for ds in datasets:
+        p = os.path.join(out, ds, "flags.json")
+        if os.path.exists(p):
+            flags += json.load(open(p))
+    flags += [f"dataset {ds}: STOPPED (lỗi toàn vẹn dữ liệu), không có kết quả" for ds in stopped]
+    flags += [f"dataset {ds}: lỗi khi chạy, kết quả không đầy đủ" for ds in failures]
+    if status != "xong":
+        flags.append(f"pipeline dừng sớm: {status}; kết quả chưa đủ")
+    try:
+        from src.evaluate_v3 import run_evaluation_v3
+        run_evaluation_v3(out, datasets=datasets, p2_margin=a.p2_margin, flags=flags, extras=a.extras,
+                          n_boot=C.N_BOOT_SMOKE if C.DEV else None)
+    except Exception:
+        open(os.path.join(out, "FAILED_eval.txt"), "w", encoding="utf-8").write(traceback.format_exc())
+        print("Đánh giá lỗi (thường do chưa đủ dữ liệu), xem FAILED_eval.txt", flush=True)
+        failures.append("eval")
+    banner(f"pipeline v3: {status}. dừng toàn vẹn: {stopped or 'không'}; lỗi: {failures or 'không'}")
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main_pipeline())

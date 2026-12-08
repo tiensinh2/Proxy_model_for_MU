@@ -12,7 +12,6 @@ import torch.nn.functional as F
 
 from . import config as C
 from .data import predict
-from .metrics_v3 import membership_auc
 from .model import ResNet18
 
 
@@ -54,42 +53,27 @@ def distill_kl(s_logits, t_logits, T):
 # Đánh giá model
 # ============================================================================
 @torch.no_grad()
-def eval_model(model, ctx, forget_mask=None):
-    """test acc, retain acc (retain_eval), logits F (fp32), loss từng mẫu test và membership AUROC.
-    forget_mask: (500,) bool vị trí F đang bị unlearn; AUROC chỉ trên F_test (selected / unselected) so với test."""
+def eval_model(model, ctx):
+    """TA (test acc trên tập test trừ 500 mẫu MIA-test), RA (retain_eval), logits F (fp32) và logits của
+    500 mẫu MIA-test và 500 mẫu MIA-retain (fp32). TA và RA tính tại chỗ (fp16 trên GPU), chỉ lưu số."""
     d = ctx.data
     model.eval()
     use_amp = ctx.device.type == "cuda"
-    n_te = ctx.eval_n_test
-    losses, correct = [], 0
-    for s in range(0, n_te, 1000):
-        e = min(n_te, s + 1000)
-        with torch.autocast(device_type=ctx.device.type, dtype=torch.float16, enabled=use_amp):
-            lg = model(d.eval_input(d.Xte[s:e]))
-        lg = lg.float()
-        y = d.yte[s:e]
-        losses.append(F.cross_entropy(lg, y, reduction="none").cpu())
-        correct += int((lg.argmax(1) == y).sum())
-    test_loss = torch.cat(losses).numpy().astype(np.float64)
+
+    def acc(x_u8, y):
+        correct = 0
+        for s in range(0, len(y), 1000):
+            with torch.autocast(device_type=ctx.device.type, dtype=torch.float16, enabled=use_amp):
+                lg = model(d.eval_input(x_u8[s:s + 1000]))
+            correct += int((lg.float().argmax(1) == y[s:s + 1000]).sum())
+        return correct / len(y)
+
+    ta = acc(d.Xte[ctx.ta_idx_t], d.yte[ctx.ta_idx_t])
     ids = ctx.retain_eval_ids_t
-    rc = 0
-    for s in range(0, len(ids), 1000):
-        b = ids[s:s + 1000]
-        with torch.autocast(device_type=ctx.device.type, dtype=torch.float16, enabled=use_amp):
-            lg = model(d.eval_input(d.X[b]))
-        rc += int((lg.float().argmax(1) == d.train_label[b]).sum())
-    logits_F = predict(model, d, d.X[d.F_ids])
-    out = dict(test_acc=correct / n_te, retain_acc=rc / len(ids), logits_F=logits_F, test_loss=test_loss,
-               mia_sel=float("nan"), mia_unsel=float("nan"))
-    if forget_mask is not None:
-        y = d.train_label[d.F_ids].cpu().numpy()
-        z = logits_F.astype(np.float64)
-        z = z - z.max(1, keepdims=True)
-        fl = -(z - np.log(np.exp(z).sum(1, keepdims=True)))[np.arange(len(y)), y]
-        te = ctx.split.split == 1
-        out["mia_sel"] = membership_auc(fl[forget_mask & te], test_loss)
-        out["mia_unsel"] = membership_auc(fl[~forget_mask & te], test_loss)
-    return out
+    ra = acc(d.X[ids], d.train_label[ids])
+    return dict(test_acc=ta, retain_acc=ra, logits_F=predict(model, d, d.X[d.F_ids]),
+                logits_mia_test=predict(model, d, d.Xte[ctx.mia_test_idx_t]),
+                logits_mia_retain=predict(model, d, d.X[ctx.mia_retain_idx_t]))
 
 
 # ============================================================================
@@ -119,9 +103,10 @@ def salun_mask(model, ctx, f_ids, f_lab, ratio):
 # ============================================================================
 # Vòng unlearn
 # ============================================================================
-def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None, tag=""):
-    """Chạy một lần unlearn. Trả dict: steps, test_acc, retain_acc, mia_sel, mia_unsel, logits_F (C,500,100),
-    loss, stop_reason, seconds, extra. Checkpoint 0 là điểm xuất phát (U = O)."""
+def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None):
+    """Chạy một lần unlearn. Trả dict: steps, test_acc (TA), retain_acc (RA), logits_F (C,500,100), logits_mia_test và
+    logits_mia_retain (C,500,100), loss, train_seconds_cum (thời gian train tích lũy tới từng checkpoint, loại eval và
+    lưu file), stop_reason, seconds, extra. Checkpoint 0 là điểm xuất phát (U = O)."""
     d, dev = ctx.data, ctx.device
     steps = steps or C.V3_CKPT_EVERY * C.V3_MAX_CKPT
     every = every or C.V3_CKPT_EVERY
@@ -133,12 +118,16 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None, tag=
     model = load_model(ctx.O_path, dev)
     teacher = None
     extra = {}
+    sync = (lambda: torch.cuda.synchronize()) if dev.type == "cuda" else (lambda: None)      # noqa: E731
     if method == "scrub":
         teacher = load_model(ctx.O_path, dev)
         teacher.eval()
         for p in teacher.parameters():
             p.requires_grad_(False)
     masks = p0 = None
+    sync()
+    t_mark = time.perf_counter()                       # đo thời gian CHỈ của bước unlearn (loại eval, lưu file)
+    t_train = 0.0
     if method == "salun":
         masks, kept = salun_mask(model, ctx, f_ids, f_lab, hp["ratio"])
         extra["mask_kept_fraction"] = kept
@@ -209,29 +198,37 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None, tag=
             return loss.item()
         raise ValueError(method)
 
-    t0 = time.perf_counter()
-    cks = [eval_model(model, ctx, forget_mask)]
-    ck_steps, ck_loss = [0], [float("nan")]
+    sync()
+    t_train += time.perf_counter() - t_mark              # thời gian chuẩn bị (SalUn: tính mặt nạ)
+    cks = [eval_model(model, ctx)]
+    ck_steps, ck_loss, ck_time = [0], [float("nan")], [t_train]
+    sync()
+    t_mark = time.perf_counter()
     stop, recent = "max_steps", []
     for t in range(steps):
         l = one_step(t)
         recent.append(l)
         step = t + 1
         if step % every == 0 or step == steps:
-            ev = eval_model(model, ctx, forget_mask)
+            sync()
+            t_train += time.perf_counter() - t_mark
+            ev = eval_model(model, ctx)
             if not (np.isfinite(ev["logits_F"]).all() and np.isfinite(recent[-1])):
                 stop = "nan"
                 break
             cks.append(ev)
             ck_steps.append(step)
             ck_loss.append(float(np.mean(recent)))
+            ck_time.append(t_train)
             recent = []
             if method == "neggrad" and cks[-1]["retain_acc"] < cks[0]["retain_acc"] - C.V3_NEGGRAD_RETAIN_DROP:
                 stop = "retain_drop"
                 break
-            if len(cks) - 1 >= C.V3_MAX_CKPT and not ctx.smoke:
+            if len(cks) - 1 >= C.V3_MAX_CKPT:
                 break
-    secs = time.perf_counter() - t0
+            sync()
+            t_mark = time.perf_counter()
+    secs = t_train
     if masks is not None:                                # kiểm tra: không có trọng số ngoài mặt nạ bị đổi
         extra["unmasked_params_changed"] = int(sum(int(((p != q) & ~m).sum()) for p, m, q in
                                                    zip(model.parameters(), masks, p0)))
@@ -240,6 +237,8 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None, tag=
         torch.cuda.empty_cache()
     return dict(steps=np.array(ck_steps), test_acc=np.array([c["test_acc"] for c in cks]),
                 retain_acc=np.array([c["retain_acc"] for c in cks]),
-                mia_sel=np.array([c["mia_sel"] for c in cks]), mia_unsel=np.array([c["mia_unsel"] for c in cks]),
                 logits_F=np.stack([c["logits_F"] for c in cks]).astype(np.float32),
-                loss=np.array(ck_loss), stop_reason=stop, seconds=secs, extra=extra)
+                logits_mia_test=np.stack([c["logits_mia_test"] for c in cks]).astype(np.float32),
+                logits_mia_retain=np.stack([c["logits_mia_retain"] for c in cks]).astype(np.float32),
+                loss=np.array(ck_loss), train_seconds_cum=np.array(ck_time), stop_reason=stop,
+                seconds=secs, extra=extra)

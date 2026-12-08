@@ -136,7 +136,8 @@ class Env:
 # Một run
 # ============================================================================
 def eff_epochs(spec, env):
-    return C.SMOKE_EPOCHS if env.smoke else spec.epochs
+    ov = getattr(env, "epochs_override", None)           # chỉ run_v3 ở chế độ DEV đặt giá trị này
+    return ov if ov else (C.SMOKE_EPOCHS if env.smoke else spec.epochs)
 
 
 def planned_n(spec, split):
@@ -206,7 +207,7 @@ def execute_run(spec, env, ctx):
           f"{log['train_seconds']:.0f}s", flush=True)
     new_rate = spec.batch_size not in env.timer.rate
     env.timer.record(spec.batch_size, len(ids), ep, log["train_seconds"])
-    if new_rate:
+    if new_rate and not getattr(env, "no_estimate", False):
         print_estimate(env, ctx)
 
 

@@ -366,6 +366,11 @@ def parse_stages(text):
 
 
 def main():
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--exp", default="v1")
+    if pre.parse_known_args()[0].exp == "v3":              # v3: một lệnh, tự chạy toàn bộ (docs/SETUP_v3.md)
+        import run_v3
+        sys.exit(run_v3.main_pipeline(sys.argv[1:]))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", required=True, help="0..5, hoặc dải như 1-4, hoặc danh sách như 1,2,5")
     ap.add_argument("--out", default="/kaggle/working")

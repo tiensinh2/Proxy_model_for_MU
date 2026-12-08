@@ -103,7 +103,7 @@ V3_NEED_TAU = 0.5                       # nhãn đáp án "cần quên": s_main 
 V3_RS_VARIANT = "rand_f0.2"             # R_s của v2 dùng để chọn: rand, f = 0.2
 V3_SEEDS = (0, 1, 2)
 V3_TOPM = (100, 200)                    # phụ: chọn theo hạng cố định top-m (chỉ khi --extras)
-V3_RETAIN_EVAL_N = 10000
+V3_RETAIN_EVAL_N = 1000 if DEV else 10000   # DEV: nhỏ để kiểm tra nhanh
 V3_CKPT_EVERY = 50                      # lưu checkpoint mỗi 50 bước (mọi phương pháp)
 V3_MAX_CKPT = 30                        # tối đa 30 checkpoint (chưa kể điểm xuất phát U = O)
 V3_DELTAS = (0.5, 1.0, 2.0)             # độ giảm test acc (điểm phần trăm); 1.0 là chính
@@ -113,14 +113,19 @@ V3_P3_MIN = 0.5
 V3_CELLS_REQUIRED = 5                   # đạt P1, P2, P3 ở ít nhất 5 trong 6 ô
 V3_NEGGRAD_RETAIN_DROP = 0.05           # NegGrad dừng khi retain acc giảm quá 5 điểm
 V3_MIA_MIN_N = 5
-V3_SMOKE_STEPS = 4                      # smoke: vài bước, checkpoint mỗi bước, đánh giá trên tập nhỏ
-V3_SMOKE_EVAL_N = 1000
-# Giá trị khởi điểm cho pilot (stage 1); KHÔNG phải kết quả đã chỉnh. Chỉnh theo utility trên ALL ở A,
-# rồi --freeze. Lưới tham khảo từ literature: SCRUB lr {5e-4,1e-3,5e-3,1e-2}, SalUn lr {5e-3,1e-2,1e-1}
-# và ngưỡng mask {0.1..1.0}; mặc định đúng của repo SalUn CHƯA được kiểm tra (xem README).
-V3_HP_DEFAULTS = dict(
+V3_MIA_N = 500                          # mẫu test cố định và mẫu retain cố định để huấn luyện bộ phân loại MIA
+V3_COST_MAX = 0.30                      # trần chi phí: T_total / T_retrain
+V3_FLAG_MIN_TEST_ACC = dict(A=0.60, B=0.40)   # cờ "test acc thấp bất thường" (ngưỡng của code, chỉ gắn cờ, không dừng)
+V3_FLAG_ACC_DIFF = 2.0                  # cờ: test acc của R và R2 lệch nhau quá ngần này (điểm phần trăm)
+V3_TIME_MARGIN = 1.15                   # --time-budget-hours: dừng trước khi bắt đầu run nếu ước tính vượt ngân sách
+# Siêu tham số CỐ ĐỊNH (không pilot thủ công), ghi vào hparams.json và dùng chung mọi chiến lược và cả hai dataset.
+# Không chỉnh theo KL tới R. Lưới trong literature đã đối chiếu: SCRUB lr {5e-4,1e-3,5e-3,1e-2}, ResNet msteps = 2;
+# SalUn lr {5e-3,1e-2,1e-1} và ngưỡng mask {0.1..1.0}. Mặc định chính xác của repo REGUN/SalUn/SCRUB CHƯA kiểm tra được.
+V3_HPARAMS = dict(
     neggrad=dict(lr=5e-4, momentum=0.9, weight_decay=0.0, forget_bs=64),
     scrub=dict(lr=5e-4, momentum=0.9, weight_decay=5e-4, T=4.0, alpha=0.5, gamma=0.99,
                max_iters=300, forget_bs=64, retain_bs=128),
     salun=dict(lr=1e-2, momentum=0.9, weight_decay=5e-4, ratio=0.5, forget_bs=64, retain_bs=128),
 )
+
+V3_HP_DEFAULTS = V3_HPARAMS             # tên cũ, giữ để tương thích
