@@ -242,20 +242,27 @@ def cell_criteria(stats, ex, idx, p2_margin):
         s, rd, co, al, orc = (stats[k]["kl_ps"] for k in (S, f"RAND_{S}", "conf_O", "ALL", "ORACLE"))
         r["d_rand"], r["d_conf"] = boot_diff(s, rd, idx), boot_diff(s, co, idx)
         r["d_all"], r["d_oracle_rand"] = boot_diff(s, al, idx), boot_diff(orc, rd, idx)
-        r["p1"] = bool(r["d_rand"][2] < 0 and r["d_conf"][2] < 0)
-        r["p2"] = bool(s.mean() <= al.mean() + p2_margin * gap)
-        den = rd.mean() - orc.mean()
-        r["improve"] = float((rd.mean() - s.mean()) / den) if den > 0 else float("nan")
-        r["p3"] = bool(den > 0 and r["improve"] >= C.V3_P3_MIN)
-        r["evaluable"] = True
-        r["passed"] = r["p1"] and r["p2"] and r["p3"]
-        r["better_than_all"] = bool(r["d_all"][2] < 0)
-        r["oracle_better_than_rand"] = bool(r["d_oracle_rand"][2] < 0)
+        s_gap, al_gap = stats[S].get("avg_gap", float("inf")), stats["ALL"].get("avg_gap", float("inf"))
+        rd_gap = stats[f"RAND_{S}"].get("avg_gap", float("inf"))
+        # P1 (chính): hơn ALL (KL và Avg Gap thấp hơn ALL, CI hiệu số KL không chứa 0)
+        r["p1"] = bool(r["d_all"][2] < 0 and s_gap < al_gap)
+        # P2: hơn RAND cùng cỡ (KL và Avg Gap thấp hơn RAND cùng cỡ, CI hiệu số KL không chứa 0)
+        r["p2"] = bool(r["d_rand"][2] < 0 and s_gap < rd_gap)
         c = stats[S]
         r["cost1"] = c.get("cost1_med", float("nan"))
         r["cost3"] = c.get("cost3_med", float("nan"))
         r["cost_ok"] = bool(r["cost1"] <= C.V3_COST_MAX) if not np.isnan(r["cost1"]) else False
-        r["beneficial"] = bool(r["passed"] and r["cost_ok"])
+        # P3 (chi phí): T_total / T_retrain <= 0.30
+        r["p3"] = bool(r["cost_ok"])
+        # P4 (báo cáo): so với conf_O
+        r["p4_better_than_conf"] = bool(r["d_conf"][2] < 0)
+        den = rd.mean() - orc.mean()
+        r["improve"] = float((rd.mean() - s.mean()) / den) if den > 0 else float("nan")
+        r["evaluable"] = True
+        r["passed"] = r["p1"] and r["p2"] and r["p3"]
+        r["better_than_all"] = r["p1"]
+        r["oracle_better_than_rand"] = bool(r["d_oracle_rand"][2] < 0)
+        r["beneficial"] = r["passed"]
         ca = stats["ALL"]
         if "tunl_med" in c and "tunl_med" in ca:                   # T_select + T_unlearn(U) < T_unlearn(ALL)?
             r["cheaper_than_all"] = bool(c["tsel1_med"] + c["tunl_med"] < ca["tunl_med"])
@@ -431,8 +438,8 @@ def optuna_section(out):
         sd = f", độ lệch giữa 3 seed của bộ được chọn {r['value_std']:.4f} (trung bình {r['value_mean']:.4f}, "\
              f"seed: {', '.join(f'{v:.4f}' for v in r['seed_values'])})" if "value_std" in r else ""
         L.append(f"- {m}: **{r['status'].upper()}**; {r['n_trials']} trial hoàn thành hoặc prune (tối đa {C.V3_OPTUNA[m]['n']}), "
-                 f"tỉ lệ NaN {r['nan_frac']:.2f}; forget acc F_cal của O = {r['fa0']:.4f}, bộ chọn hạ {r['gain'] * 100:.1f} điểm"
-                 f"{sd}; thời gian Optuna {r['spent_optuna'] / 60:.1f} phút + chạy lại top-5 x 3 seed {r['rerun_seconds'] / 60:.1f} phút "
+                 f"tỉ lệ NaN {r['nan_frac']:.2f}; Avg Gap của O = {r.get('avg_gap_O', float('nan')):.4f}, bộ chọn giảm {r.get('gain_ratio', 0.0) * 100:.1f}%"
+                 f"{sd}; thời gian Optuna {r['spent_optuna'] / 60:.1f} phút + chạy lại top-5 x 3 seed {r.get('rerun_seconds', 0.0) / 60:.1f} phút "
                  f"(chi phí của thí nghiệm, không tính vào T_total/T_retrain)"
                  + (f"; sát biên {r['boundary']['hits']}, đã mở biên một lần" if r.get("boundary", {}).get("done") else "")
                  + (f"; LÝ DO THẤT BẠI: {'; '.join(r['failure_reasons'])}" if r.get("failure_reasons") else ""))
@@ -476,10 +483,12 @@ def write_summary(out, per_fs, p2_margin, flags, extras=False):
             if isinstance(k, tuple):
                 S_.append(f"| {k[1]}/{k[2]} | {k[3]} | {np.mean(v):.4f} ± {np.std(v):.4f} ({len(v)}) |")
         S_.append("")
-    S_.append("Cell đạt nếu tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3. P1: KL(R||U) thấp hơn RAND cùng cỡ và conf_O, "
-              "CI hiệu số (ghép cặp) không chứa 0. P2: KL_S <= KL_ALL + biên x (KL(R||O) - sàn nhiễu). "
-              "P3: (KL_RAND - KL_S) / (KL_RAND - KL_ORACLE) >= 0.5. Chi phí xét theo T_select một seed R_s (cách dùng thực tế); "
-              "cột ba seed nằm trong `report_fs*.md`. Ba kết cục: (a) đạt; (b) chọn lọc không hơn ALL ở cùng utility; (c) ORACLE không hơn RAND. "
+    S_.append("Cell đạt nếu tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3. "
+              "P1 (chính): KL(R||U) và Avg Gap thấp hơn ALL, CI hiệu số KL (ghép cặp) không chứa 0. "
+              "P2: KL(R||U) và Avg Gap thấp hơn RAND cùng cỡ, CI hiệu số KL không chứa 0. "
+              "P3 (chi phí): T_total / T_retrain <= 0.30 (xét theo T_select một seed R_s, cách dùng thực tế; cột ba seed nằm trong `report_fs*.md`). "
+              "P4 (báo cáo): so với conf_O. Phụ: (KL_RAND - KL_S) / (KL_RAND - KL_ORACLE) >= 0.5. "
+              "Bốn kết cục: (a) đạt; (b) chọn lọc không hơn ALL ở cùng utility; (c) ORACLE không hơn RAND; (d) hơn ALL nhưng không hơn conf_O (P4). "
               "Tiêu chí không đổi sau khi thấy số.\n")
     S_.append("**Hai cách đọc chi phí (không chọn cách đẹp hơn):** θ được hiệu chuẩn bằng R và R2 (cần retrain đầy đủ); chi phí đó KHÔNG nằm trong "
               "T_total vì là chi phí của thí nghiệm. Vì vậy T_total/T_retrain là chi phí của một quy trình cần một quy tắc chọn θ không cần R "
@@ -489,8 +498,7 @@ def write_summary(out, per_fs, p2_margin, flags, extras=False):
            "- Không phải xóa theo yêu cầu quyền riêng tư: mẫu không được chọn vẫn nằm trong dữ liệu đã train; \"không cần quên\" chỉ nghĩa là đầu ra "
            "của O gần R trên mẫu đó. MIA và AUROC membership là bước an toàn tối thiểu, không phải chứng nhận.",
            "- \"Cần quên\" định nghĩa bằng KL với ngưỡng 0.5 từ R và R2; θ hiệu chuẩn bằng chúng, ngoài thực tế không có.",
-           "- Siêu tham số tìm trên A bằng một seed và một mục tiêu (quên nhiều nhất trong ngân sách utility 2 điểm), dùng lại cho B; có thể không tối ưu cho B "
-           "hoặc cho mục tiêu khác. Mục tiêu không biết R nên có thể chọn bộ quên quá mức (forget acc thấp hơn R).",
+           "- Siêu tham số tìm trên A, chiến lược ALL, một seed, theo Avg Gap tới R (có dùng R, như các benchmark), dùng lại cho B; có thể thiên về cấu hình hợp với ALL và không tối ưu cho B. Quy trình triển khai không có R nên không áp dụng cách tuning này.",
            "- Nhiều forget set không phải nhiều model O độc lập hoàn toàn: cùng recipe, khác tập F và seed; một model O mỗi (forget set, dataset); "
            "siêu tham số chọn trên ALL nên có thể bất lợi cho chiến lược khác.",
            "- s_rs và s_hybrid được phát hiện sau khi xem kết quả v2; v3 là lần kiểm chứng đầu tiên trên unlearn thật.",

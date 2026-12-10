@@ -32,8 +32,8 @@ from src import config as C                                                     
 from src.select_v3 import (check_scores_columns, make_selection, save_selection, seed_of,    # noqa: E402
                            strategy_ids)
 
-HP_SOURCE = ("Do Optuna chọn (mục 3c): chỉ trên A, forget set 0, chiến lược ALL, seed 0; mục tiêu = forget acc thấp nhất trên F_cal trong ngân sách "
-             "utility (rdrop <= 2 điểm trên tune_retain_idx); không dùng R, R2, s_main, test acc hay F_test; top-5 trial chạy lại 3 seed.")
+HP_SOURCE = ("Do Optuna chọn (mục 3c): chỉ trên A, forget set 0, chiến lược ALL, seed 0; mục tiêu = min Avg Gap tới R (|ΔUA| trên F_cal, "
+             "|ΔRA| trên tune_retain_idx, |ΔTA| trên tune_test_idx, |ΔMIA|) với ràng buộc TA giảm <= 5 điểm so với O; top-5 trial chạy lại 3 seed.")
 
 
 class OutOfTime(Exception):
@@ -112,20 +112,47 @@ def get_fsenv(env, fs):
 
 
 def fixed_indices(d, split, n_test, seed=C.SPLIT_SEED):
-    """retain_eval (10,000 từ D \\ F), mia_test_idx (500 từ test, không giao với test dùng cho TA), mia_retain_idx (500 từ
-    D \\ F, không giao với retain_eval), ta_idx (phần test còn lại). `seed` = split_seed của forget set."""
-    p = os.path.join(d, "retain_eval.npy")
-    if not os.path.exists(p):
-        rng = np.random.default_rng(np.random.SeedSequence([seed, 77]))
-        np.save(p, np.sort(rng.choice(split.D_r_ids, size=C.V3_RETAIN_EVAL_N, replace=False)))
-        rng = np.random.default_rng(np.random.SeedSequence([seed, 91]))
-        mt = np.sort(rng.choice(n_test, size=C.V3_MIA_N, replace=False))
-        np.save(os.path.join(d, "mia_test_idx.npy"), mt)
-        np.save(os.path.join(d, "ta_idx.npy"), np.setdiff1d(np.arange(n_test), mt))
-        rest = np.setdiff1d(split.D_r_ids, np.load(p))
-        rng = np.random.default_rng(np.random.SeedSequence([seed, 92]))
-        np.save(os.path.join(d, "mia_retain_idx.npy"), np.sort(rng.choice(rest, size=C.V3_MIA_N, replace=False)))
-    return {k: np.load(os.path.join(d, f"{k}.npy")) for k in ("retain_eval", "mia_test_idx", "ta_idx", "mia_retain_idx")}
+    """retain_eval (10,000 từ D \\ F), tune_retain_idx (5,000 từ D \\ F, không giao retain_eval),
+    mia_retain_idx (500 từ D \\ F, không giao retain_eval và tune_retain),
+    tune_test_idx (2,000 từ test CIFAR-100, bị loại khỏi TA báo cáo),
+    mia_test_idx (500 từ test, không giao với test dùng cho TA),
+    ta_idx (phần test còn lại). `seed` = split_seed của forget set."""
+    p_re = os.path.join(d, "retain_eval.npy")
+    p_tr = os.path.join(d, "tune_retain_idx.npy")
+    p_mr = os.path.join(d, "mia_retain_idx.npy")
+    p_tt = os.path.join(d, "tune_test_idx.npy")
+    p_mt = os.path.join(d, "mia_test_idx.npy")
+    p_ta = os.path.join(d, "ta_idx.npy")
+    if not (os.path.exists(p_re) and os.path.exists(p_tr) and os.path.exists(p_mr) and
+            os.path.exists(p_tt) and os.path.exists(p_mt) and os.path.exists(p_ta)):
+        rng_re = np.random.default_rng(np.random.SeedSequence([seed, 77]))
+        re = np.sort(rng_re.choice(split.D_r_ids, size=C.V3_RETAIN_EVAL_N, replace=False))
+        np.save(p_re, re)
+
+        rest_r = np.setdiff1d(split.D_r_ids, re)
+        rng_tr = np.random.default_rng(np.random.SeedSequence([seed, 101]))
+        tr = np.sort(rng_tr.choice(rest_r, size=C.V3_TUNE_RETAIN_N, replace=False))
+        np.save(p_tr, tr)
+
+        rest_r2 = np.setdiff1d(rest_r, tr)
+        rng_mr = np.random.default_rng(np.random.SeedSequence([seed, 92]))
+        mr = np.sort(rng_mr.choice(rest_r2, size=C.V3_MIA_N, replace=False))
+        np.save(p_mr, mr)
+
+        rng_tt = np.random.default_rng(np.random.SeedSequence([seed, 81]))
+        tt = np.sort(rng_tt.choice(n_test, size=C.V3_TUNE_TEST_N, replace=False))
+        np.save(p_tt, tt)
+
+        rest_t = np.setdiff1d(np.arange(n_test), tt)
+        rng_mt = np.random.default_rng(np.random.SeedSequence([seed, 91]))
+        mt = np.sort(rng_mt.choice(rest_t, size=C.V3_MIA_N, replace=False))
+        np.save(p_mt, mt)
+
+        ta = np.setdiff1d(rest_t, mt)
+        np.save(p_ta, ta)
+
+    return {k: np.load(os.path.join(d, f"{k}.npy")) for k in
+            ("retain_eval", "tune_retain_idx", "mia_retain_idx", "tune_test_idx", "mia_test_idx", "ta_idx")}
 
 
 def make_ctx(env, fs, exp):
@@ -136,7 +163,9 @@ def make_ctx(env, fs, exp):
     d = os.path.join(env.out, f"fs{fs}", exp)
     ix = fixed_indices(d, split, int(c2.data.Xte.shape[0]), fs)
     assert np.intersect1d(ix["mia_test_idx"], ix["ta_idx"]).size == 0
+    assert np.intersect1d(ix["tune_test_idx"], ix["ta_idx"]).size == 0
     assert np.intersect1d(ix["mia_retain_idx"], ix["retain_eval"]).size == 0
+    assert np.intersect1d(ix["tune_retain_idx"], ix["retain_eval"]).size == 0
     np.save(os.path.join(d, "mia_test_labels.npy"), c2.data.yte[torch.as_tensor(ix["mia_test_idx"], device=dev)].cpu().numpy())
     T = lambda a: torch.as_tensor(a, device=dev)                                              # noqa: E731
     ctx = Ctx()
@@ -463,15 +492,16 @@ def record_stop(env, out, fs, ds, e, why):
 # ============================================================================
 def optuna_step(env, reuse, commit):
     """Trả hp_all (đã đóng băng). Chỉ A, forget set 0. Raise OutOfTime nếu hết giờ (chạy tiếp được), TuningFailed nếu không tuning được."""
-    from src.tune_v3 import Tuner, tune_method
+    from src.tune_v3 import Tuner, run_diagnostics, tune_method
     hp_path = os.path.join(env.out, "hparams.json")
     if os.path.exists(hp_path) and json.load(open(hp_path)).get("frozen"):
         print("hparams.json đã đóng băng: bỏ qua Optuna")
         return json.load(open(hp_path))["hp"]
-    banner("Optuna (A, forget set 0, ALL, seed 0): chỉ dùng F_cal và tune_retain_idx, không dùng R, R2, s_main, test acc, F_test")
-    ctx = prepare_dataset(env, 0, "A", reuse, commit, only_O=True)
-    tuner = Tuner(ctx, ctx.dir, dev_steps=env.dev_steps)
-    print(f"  forget acc F_cal của O = {tuner.fa0:.4f}; retain acc (2,000 mẫu tune) của O = {tuner.ret0:.4f}")
+    banner("Optuna (A, forget set 0, ALL, seed 0): tuning theo Avg Gap tới R trên F_cal, tune_retain_idx, tune_test_idx")
+    ctx = prepare_dataset(env, 0, "A", reuse, commit, only_O=False)
+    run_diagnostics(ctx, env.out)
+    tuner = Tuner(ctx, env.out, dev_steps=env.dev_steps)
+    print(f"  Avg Gap tới R của O = {tuner.avg_gap_O:.4f}; UA_O={tuner.ua_O:.4f}, RA_O={tuner.ra_O:.4f}, TA_O={tuner.ta_O:.4f}, MIA_O={tuner.mia_O:.4f}")
     results = {}
     for m in C.V3_METHODS:
         env.budget.before("optuna_" + m)
@@ -481,8 +511,8 @@ def optuna_step(env, reuse, commit):
         if r["status"] == "incomplete":
             raise OutOfTime("optuna_" + m)
         results[m] = r
-        print(f"  Optuna {m}: {r['status']}, {r['n_trials']} trial, giá trị bộ chọn (trung bình 3 seed) "
-              f"{r.get('value_mean', float('nan')):.4f} so với O {r['fa0']:.4f}", flush=True)
+        print(f"  Optuna {m}: {r['status']}, {r['n_trials']} trial, Avg Gap bộ chọn (trung bình 3 seed) "
+              f"{r.get('value_mean', float('nan')):.4f} so với O {tuner.avg_gap_O:.4f} (giảm {r.get('gain_ratio', 0.0) * 100:.1f}%)", flush=True)
     failed = {m: r for m, r in results.items() if r["status"] == "failed"}
     if failed:
         lines = ["# TUNING_FAILED", "", "Optuna không tuning được; dừng và báo, không tự chạy tiếp (mục 3c).", ""]

@@ -192,9 +192,14 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, total_steps=None, eval_fn=No
                 for p, m, q in zip(model.parameters(), masks, p0):
                     p.copy_(torch.where(m, p, q))
 
+    bn_mode = hp.get("bn_mode", "eval")
+
     def one_step(t):
         """Trả loss (float) của bước; NaN/inf nếu loss không hữu hạn (khi đó KHÔNG cập nhật)."""
-        freeze_bn_stats(model)
+        if bn_mode == "eval":
+            freeze_bn_stats(model)
+        else:
+            model.train()
         if method == "neggrad":                          # tối đa hóa loss: fp32, không AMP
             b = fc.next()
             loss = -F.cross_entropy(fwd(d.train_input(f_ids[b], gen), False).float(), f_lab[b])

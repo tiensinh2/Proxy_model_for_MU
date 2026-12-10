@@ -120,24 +120,25 @@ V3_TIME_MARGIN = 1.15                   # --time-budget-hours: dừng trước k
 # Siêu tham số thật do Optuna chọn (mục 3c, tune_v3.py) và ghi vào hparams.json. V3_HPARAMS CHỈ là giá trị khởi điểm
 # an toàn dùng cho preflight (1 bước) và test, KHÔNG dùng cho kết quả.
 V3_HPARAMS = dict(
-    neggrad=dict(lr=1e-5, momentum=0.0, weight_decay=0.0, clip_norm=1.0, forget_bs=64, max_steps=100),
-    scrub=dict(lr=1e-4, momentum=0.9, weight_decay=5e-4, T=4.0, alpha=0.5, gamma=0.99, clip_norm=1.0,
+    neggrad=dict(bn_mode="eval", lr=1e-5, momentum=0.0, weight_decay=0.0, clip_norm=1.0, forget_bs=64, max_steps=100),
+    scrub=dict(bn_mode="eval", lr=1e-4, momentum=0.9, weight_decay=5e-4, T=4.0, alpha=0.5, gamma=0.99, clip_norm=1.0,
                max_iters=100, forget_bs=64, retain_bs=128),
-    salun=dict(lr=1e-3, momentum=0.9, weight_decay=5e-4, ratio=0.5, forget_bs=64, retain_bs=128, max_steps=100),
+    salun=dict(bn_mode="eval", lr=1e-3, momentum=0.9, weight_decay=5e-4, ratio=0.5, clip_norm=1.0, forget_bs=64,
+               retain_bs=128, max_steps=100),
 )
 
 # ---- Optuna (mục 3c)
 V3_TUNE_RETAIN_N = 5000                 # tune_retain_idx.npy: không giao retain_eval.npy
-V3_TUNE_EVAL_N = 2000                   # trong Optuna chỉ đánh giá retain trên 2,000 mẫu cố định của tập trên
-V3_TUNE_RDROP_BUDGET = 2.0              # ngân sách utility (điểm): chỉ tính checkpoint có rdrop <= 2 (đề xuất của spec; bạn chốt)
-V3_TUNE_PRUNE_RDROP = 10.0              # prune khi rdrop > 10 điểm
+V3_TUNE_TEST_N = 2000                   # tune_test_idx.npy: 2,000 mẫu của test CIFAR-100, bị loại khỏi TA báo cáo
+V3_TUNE_TA_DROP_HARD_LIMIT = 5.0        # chỉ xét checkpoint có TA giảm <= 5 điểm so với O
+V3_TUNE_PRUNE_DROP = 15.0               # pruner chỉ cắt khi NaN hoặc TA giảm > 15 điểm
 V3_TUNE_TOP_K = 5                       # top-5 trial chạy lại 3 seed
 V3_TUNE_SEEDS = (0, 1, 2)
-V3_TUNE_MIN_GAIN = 0.05                 # bộ tốt nhất phải hạ forget acc F_cal thấp hơn O ít nhất 5 điểm
+V3_TUNE_MIN_GAIN_RATIO = 0.20           # bộ tốt nhất phải có Avg Gap thấp hơn của O ít nhất 20%
 V3_TUNE_NAN_MAX_FRAC = 0.5              # tỉ lệ trial NaN > 50% thì báo "không tuning được"
 V3_TUNE_STARTUP = 20                    # TPESampler n_startup_trials
 V3_TUNE_BOUNDARY = 0.05                 # tham số liên tục nằm trong 5% khoảng log gần biên thì coi là "sát biên"
-V3_OPTUNA = dict(neggrad=dict(n=300, minutes=30), scrub=dict(n=200, minutes=60), salun=dict(n=150, minutes=90))
+V3_OPTUNA = dict(neggrad=dict(n=300, minutes=60), scrub=dict(n=200, minutes=90), salun=dict(n=300, minutes=90))
 V3_BUDGET_MIN_REMAINING_MIN = 30        # còn dưới 30 phút ngân sách thì không bắt đầu bước mới
 V3_FORGET_SETS = (0, 1, 2)              # split_seed của forget set; lịch ở mục 8
 V3_SEED_OFFSET = 100                    # seed train của forget set f = seed gốc + 100 * f

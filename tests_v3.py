@@ -170,24 +170,28 @@ def test_criteria():
     ex = SimpleNamespace(kl0=np.full(250, 3.0), floor=np.full(250, 0.5), nT=250)
     idx = boot_idx(250, 300)
     nz = lambda m: m + rng.normal(0, 0.05, 250)                                           # noqa: E731
-    stats = {"ALL": dict(kl_ps=nz(1.0), tunl_med=0.4), "ORACLE": dict(kl_ps=nz(0.8)), "conf_O": dict(kl_ps=nz(2.0)),
-             "s_rs": dict(kl_ps=nz(1.2), cost1_med=0.25, tsel1_med=0.2, tunl_med=0.05),
-             "RAND_s_rs": dict(kl_ps=nz(2.0)), "s_hybrid": dict(kl_ps=nz(1.9)), "RAND_s_hybrid": dict(kl_ps=nz(2.0))}
+    stats = {"ALL": dict(kl_ps=nz(1.5), avg_gap=0.15, tunl_med=0.4),
+             "ORACLE": dict(kl_ps=nz(0.8), avg_gap=0.08),
+             "conf_O": dict(kl_ps=nz(2.0), avg_gap=0.20),
+             "s_rs": dict(kl_ps=nz(1.2), avg_gap=0.10, cost1_med=0.25, tsel1_med=0.2, tunl_med=0.05),
+             "RAND_s_rs": dict(kl_ps=nz(2.0), avg_gap=0.18),
+             "s_hybrid": dict(kl_ps=nz(1.9), avg_gap=0.19),
+             "RAND_s_hybrid": dict(kl_ps=nz(2.0), avg_gap=0.20)}
     cr = cell_criteria(stats, ex, idx, 0.10)
     r = cr["per_S"]["s_rs"]
-    assert r["p1"] and r["p2"] and r["p3"] and r["passed"]        # 1.2 <= 1.0 + 0.1 x 2.5; cải thiện (2.0-1.2)/(2.0-0.8)
+    assert r["p1"] and r["p2"] and r["p3"] and r["passed"]        # KL(s_rs) < ALL and KL(s_rs) < RAND
     assert np.isclose(r["improve"], (2.0 - 1.2) / (2.0 - 0.8), atol=0.05)
-    assert r["cost_ok"] and r["beneficial"] and r["cheaper_than_all"] and cr["cell_beneficial"]
-    assert not cr["per_S"]["s_hybrid"]["p3"]
-    stats["s_rs"]["cost1_med"] = 0.31                              # vượt trần 0.30: P1-P3 đạt nhưng không có lợi chi phí
+    assert r["cost_ok"] and r["beneficial"] and cr["cell_beneficial"]
+    assert not cr["per_S"]["s_hybrid"]["p1"]
+    stats["s_rs"]["cost1_med"] = 0.31                              # vượt trần 0.30: P3 không đạt
     r = cell_criteria(stats, ex, idx, 0.10)["per_S"]["s_rs"]
-    assert r["passed"] and not r["cost_ok"] and not r["beneficial"]
+    assert not r["p3"] and not r["passed"] and not r["beneficial"]
     stats["s_rs"]["cost1_med"] = 0.25
-    stats["conf_O"] = dict(kl_ps=nz(1.0))
+    stats["ALL"] = dict(kl_ps=nz(1.0), avg_gap=0.08, tunl_med=0.4)
     assert not cell_criteria(stats, ex, idx, 0.10)["per_S"]["s_rs"]["p1"]
     stats["ORACLE"] = dict(kl_ps=nz(2.5))
     cr = cell_criteria(stats, ex, idx, 0.10)
-    assert not cr["per_S"]["s_rs"]["p3"] and cr["oracle_not_better"]
+    assert cr["oracle_not_better"]
     miss = cell_criteria({"ALL": stats["ALL"]}, ex, idx, 0.10)
     assert not miss["evaluable"] and not miss["cell_pass"]
     d, lo, hi = boot_diff(np.zeros(250), np.ones(250), idx)
@@ -201,11 +205,18 @@ def test_fixed_indices():
     sp = SimpleNamespace(D_r_ids=np.arange(500, 50000), F_ids=np.arange(500))
     d = tempfile.mkdtemp()
     ix = run_v3.fixed_indices(d, sp, 10000)
-    assert len(ix["mia_test_idx"]) == 500 and len(ix["ta_idx"]) == 9500 and len(ix["retain_eval"]) == C.V3_RETAIN_EVAL_N
+    assert len(ix["mia_test_idx"]) == 500 and len(ix["ta_idx"]) == 7500 and len(ix["tune_test_idx"]) == 2000
+    assert len(ix["retain_eval"]) == C.V3_RETAIN_EVAL_N and len(ix["tune_retain_idx"]) == C.V3_TUNE_RETAIN_N
+    assert len(ix["mia_retain_idx"]) == C.V3_MIA_N
     assert np.intersect1d(ix["mia_test_idx"], ix["ta_idx"]).size == 0, "MIA-test không giao với test dùng cho TA"
-    assert len(np.union1d(ix["mia_test_idx"], ix["ta_idx"])) == 10000
+    assert np.intersect1d(ix["tune_test_idx"], ix["ta_idx"]).size == 0, "tune_test không giao với test dùng cho TA"
+    assert np.intersect1d(ix["tune_test_idx"], ix["mia_test_idx"]).size == 0
+    assert len(np.union1d(ix["tune_test_idx"], np.union1d(ix["mia_test_idx"], ix["ta_idx"]))) == 10000
     assert np.isin(ix["retain_eval"], sp.D_r_ids).all() and np.isin(ix["mia_retain_idx"], sp.D_r_ids).all()
+    assert np.isin(ix["tune_retain_idx"], sp.D_r_ids).all()
     assert np.intersect1d(ix["mia_retain_idx"], ix["retain_eval"]).size == 0
+    assert np.intersect1d(ix["tune_retain_idx"], ix["retain_eval"]).size == 0
+    assert np.intersect1d(ix["tune_retain_idx"], ix["mia_retain_idx"]).size == 0
     ix2 = run_v3.fixed_indices(d, sp, 10000)
     assert all(np.array_equal(ix[k], ix2[k]) for k in ix), "cố định giữa các lần chạy"
 
@@ -261,20 +272,20 @@ def test_tune_helpers():
             return (lo * hi) ** 0.5
         def suggest_categorical(self, name, choices):          # noqa: E301
             return choices[-1]
-    for m, keys in (("neggrad", {"lr", "momentum", "weight_decay", "clip_norm", "forget_bs", "max_steps"}),
-                    ("scrub", {"lr", "momentum", "weight_decay", "T", "alpha", "gamma", "clip_norm", "max_iters", "forget_bs", "retain_bs"}),
-                    ("salun", {"lr", "momentum", "weight_decay", "ratio", "forget_bs", "retain_bs", "max_steps"})):
+    for m, keys in (("neggrad", {"bn_mode", "lr", "momentum", "weight_decay", "clip_norm", "forget_bs", "max_steps"}),
+                    ("scrub", {"bn_mode", "lr", "momentum", "weight_decay", "T", "alpha", "gamma", "clip_norm", "max_iters", "forget_bs", "retain_bs"}),
+                    ("salun", {"bn_mode", "lr", "momentum", "weight_decay", "ratio", "clip_norm", "forget_bs", "retain_bs", "max_steps"})):
         hp = build_hp(m, sample_params(m, Fake(), SPACE))
         assert set(hp) == keys, (m, set(hp) ^ keys)
-    assert SPACE["neggrad"]["lr"] == (1e-6, 1e-3) and SPACE["scrub"]["lr"] == (1e-5, 1e-3) and SPACE["salun"]["lr"] == (1e-4, 3e-2)
-    assert SPACE["neggrad"]["clip_norm"] == (0.1, 10.0) and "clip_norm" not in SPACE["salun"]
+    assert SPACE["neggrad"]["lr"] == (1e-6, 1e-3) and SPACE["scrub"]["lr"] == (1e-5, 1e-3) and SPACE["salun"]["lr"] == (1e-6, 1e-3)
+    assert SPACE["neggrad"]["clip_norm"] == (0.05, 5.0) and SPACE["salun"]["clip_norm"] == (0.1, 10.0)
     assert boundary_hits("neggrad", dict(lr=1.0001e-6, clip_norm=1.0), SPACE) == {"lr": "low"}
-    assert boundary_hits("neggrad", dict(lr=9.9e-4, clip_norm=9.9), SPACE) == {"lr": "high", "clip_norm": "high"}
-    assert boundary_hits("salun", dict(lr=1e-3), SPACE) == {}
+    assert boundary_hits("neggrad", dict(lr=9.9e-4, clip_norm=4.95), SPACE) == {"lr": "high", "clip_norm": "high"}
+    assert boundary_hits("salun", dict(lr=1e-4, clip_norm=1.0), SPACE) == {}
     nb = extend_bounds(SPACE, "neggrad", {"lr": "low", "clip_norm": "high"})
-    assert nb["neggrad"]["lr"] == (1e-7, 1e-3) and nb["neggrad"]["clip_norm"] == (0.1, 100.0)
+    assert nb["neggrad"]["lr"] == (1e-7, 1e-3) and nb["neggrad"]["clip_norm"] == (0.05, 50.0)
     assert SPACE["neggrad"]["lr"] == (1e-6, 1e-3), "không sửa tại chỗ"
-    assert C.V3_OPTUNA == dict(neggrad=dict(n=300, minutes=30), scrub=dict(n=200, minutes=60), salun=dict(n=150, minutes=90))
+    assert C.V3_OPTUNA == dict(neggrad=dict(n=300, minutes=60), scrub=dict(n=200, minutes=90), salun=dict(n=300, minutes=90))
 
 
 def test_invalid_runs():
@@ -380,7 +391,7 @@ def run_all(device=None):
     if device is not None:
         test_unlearn_methods(device)
         print("  PASS test_unlearn_methods")
-    print("tests v3: tất cả pass")
+    print("tests v3: ALL PASS")
 
 
 def check_outputs(out, datasets=("A", "B"), forget_sets=(0,)):

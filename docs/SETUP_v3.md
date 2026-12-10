@@ -74,40 +74,32 @@ Lần chạy đầu: NegGrad và SCRUB bị **NaN** gần như mọi run (NegGra
 3. **Checkpoint dày:** mỗi 1 bước trong 10 bước đầu, mỗi 5 bước tới bước 100, sau đó mỗi 25 bước, tối đa 60 checkpoint. Điều kiện dừng `retain_drop` kiểm tra tại mọi checkpoint.
 4. **Báo trạng thái trung thực:** nếu một phương pháp có bất kỳ run NaN hoặc 0 checkpoint nào thì `summary.md` ghi `INVALID (n/N run NaN)` cho phương pháp đó ở dataset đó; không in "xong" và không tính vào ước lượng thời gian. Pipeline kết thúc với `lỗi: có` nếu có phương pháp INVALID.
 
-## 3c. Tìm siêu tham số bằng Optuna
-**Mục tiêu:** mỗi phương pháp một bộ siêu tham số duy nhất, chọn **không dùng R, R2, s_main, test acc hay F_test**, rồi **đóng băng** trước khi chạy bất kỳ chiến lược nào (mục 7). Không chỉnh lại sau khi thấy kết quả các chiến lược.
+## 3c. Tìm siêu tham số bằng Optuna (bản sửa sau lần Optuna đầu)
+**Vì sao sửa:** lần Optuna đầu (mục tiêu "quên nhiều nhất trong ngân sách mất 2 điểm retain") chỉ quên được 3.6–6 điểm cho cả ba phương pháp, SalUn có 0 trial hoàn tất (lr chạm cận dưới 1e-4, retain tụt hơn 10 điểm sau 15–20 bước), SCRUB có `alpha` và `clip_norm` sát biên, NegGrad và SCRUB chạm timeout. Mục tiêu đó cũng không phải cách thông thường của các benchmark unlearning (tuning để **gần R**, đo bằng Avg Gap).
 
-**Dữ liệu dùng cho tuning:** chạy trên chiến lược ALL (U = F), dataset A, seed 0. Hai tập mới, lưu lại và cố định (`split_seed` = 0):
-- `tune_retain_idx.npy`: 5,000 mẫu từ D \ F, **không giao** với `retain_eval.npy`;
-- đo forget acc trên các mẫu F_cal (đã có từ mục 2). Đây là mẫu thuộc U, không phải held-out.
-Không dùng test 10,000 và không dùng `retain_eval.npy` khi tuning.
+**Nguyên tắc mới (cần ghi trong báo cáo):** tuning **có dùng R** (như các benchmark), chạy trên chiến lược **ALL** ở A, seed 0, rồi đóng băng. Tuning trên ALL cho ALL một baseline mạnh nhất có thể, nên nếu chọn lọc vẫn hơn ALL thì kết luận chắc hơn. Đây là kết quả benchmark, không phải quy trình triển khai (triển khai không có R). Hạn chế: có thể thiên về cấu hình hợp với ALL (mục 9).
 
-**Hàm mục tiêu (cần tối thiểu hóa):** chạy trial tới `max_steps`, đo mỗi checkpoint (mục 3b) hai số: `fa_cal` = forget acc trên F_cal theo `y_train`; `rdrop` = độ giảm acc trên `tune_retain_idx` so với O. Giá trị trial = **min của `fa_cal` trên các checkpoint có `rdrop` ≤ 2 điểm** (giá trị tại bước 0 là forget acc của O, nên mọi trial có giá trị ≤ giá trị đó). Hòa thì chọn trial ít bước hơn. Trial NaN hoặc không có checkpoint hợp lệ thì trả giá trị = forget acc của O và gọi `trial.set_user_attr('nan', True)`. Ý nghĩa: **quên nhiều nhất trong ngân sách utility 2 điểm**, nhất quán với cách so sánh cùng utility ở mục 5. Ngân sách 2 điểm là đề xuất của mình; bạn chốt.
+**Dữ liệu cho tuning (cố định, `split_seed` = 0):** `tune_retain_idx.npy` (5,000 mẫu từ D \ F, không giao `retain_eval.npy`) và `tune_test_idx.npy` (2,000 mẫu của test CIFAR-100, **bị loại khỏi TA báo cáo**; TA cuối báo trên 8,000 mẫu còn lại). Mốc của R (UA, RA, TA, MIA) tính một lần trên F_cal, `tune_retain_idx`, `tune_test_idx`.
 
-Lưu ý hạn chế (ghi vào báo cáo): mục tiêu này không biết R nên có thể chọn bộ quên quá mức (forget acc thấp hơn R). Đây là chủ đích, vì dùng R để tune sẽ làm chiến lược chọn lọc trông tốt hơn một cách gián tiếp.
+**Hàm mục tiêu (tối thiểu hóa):** với mỗi checkpoint của trial, tính **Avg Gap** = trung bình của |ΔUA| (trên F_cal), |ΔRA| (trên `tune_retain_idx`), |ΔTA| (trên `tune_test_idx`), |ΔMIA| so với R. Giá trị trial = **min Avg Gap qua các checkpoint**, chỉ xét checkpoint có TA giảm ≤ 5 điểm so với O (ràng buộc cứng). Trial NaN hoặc không có checkpoint hợp lệ: trả Avg Gap của O. Ghi thêm KL(R ‖ U) trên F_cal làm chỉ số phụ (`user_attr`). Báo Avg Gap của O làm mốc "không làm gì".
 
-**Cấu hình Optuna:**
-- `optuna.create_study(direction="minimize", sampler=TPESampler(seed=0), pruner=MedianPruner(n_startup_trials=5, n_warmup_steps=10), storage="sqlite:///{out}/optuna_{method}.db", load_if_exists=True)`; cài bằng `pip install optuna` nếu thiếu. Dùng storage để chạy tiếp sau khi hết giờ Kaggle.
-- **Số trial và ngân sách thời gian:** dùng `study.optimize(..., n_trials=N, timeout=T)`, dừng khi chạm một trong hai. NegGrad N = 300, T = 30 phút; SCRUB N = 200, T = 60 phút; SalUn N = 150, T = 90 phút. Tổng Optuna tối đa khoảng 3 giờ. Số trial là cận trên; ghi số trial thực sự hoàn thành.
-- Thời gian thực của một trial gồm cả eval ở mỗi checkpoint. Để eval rẻ, trong Optuna chỉ đánh giá trên **2,000 mẫu cố định** của `tune_retain_idx` và trên F_cal (không dùng cả 5,000), checkpoint dày chỉ ở 10 bước đầu rồi thưa theo mục 3b.
-- **Chọn bộ cuối cùng:** lấy top-5 trial theo giá trị mục tiêu, **chạy lại mỗi bộ với 3 seed** trên ALL (A), chọn bộ có trung bình giá trị mục tiêu thấp nhất và không có seed nào NaN. Cách này tránh chọn nhầm bộ thắng do nhiễu một seed.
-- Dùng `TPESampler(seed=0, multivariate=True)` và `n_startup_trials=20`.
-- Prune khi NaN hoặc khi `rdrop` > 10 điểm.
-- Không chạy song song nhiều trial trên cùng GPU (để thời gian ghi nhận được so sánh).
+**Cấu hình:** `TPESampler(seed=0, multivariate=True, n_startup_trials=20)`; `study.enqueue_trial()` đưa cấu hình mặc định của REGUN làm trial đầu tiên (dùng làm baseline); storage sqlite để chạy tiếp. **Pruner chỉ cắt khi NaN hoặc TA giảm > 15 điểm** (bỏ median pruner vì lần đầu cắt 59/83 trial SCRUB có thể là trial lr nhỏ cần nhiều bước). Không chạy song song trên cùng GPU. Số trial: NegGrad 300 (timeout 60 phút), SCRUB 200 (timeout 90 phút), SalUn 300 (timeout 90 phút).
 
-| Phương pháp | Không gian tìm kiếm |
+**Không gian tìm kiếm (đã nới biên theo kết quả lần đầu):**
+| Phương pháp | Tham số |
 |---|---|
-| NegGrad | `lr` log-uniform 1e-6..1e-3; `momentum` {0, 0.9}; `clip_norm` log-uniform 0.1..10; `forget_bs` {32, 64, 128}; `max_steps` {100, 300, 1000} |
-| SCRUB | `lr` log-uniform 1e-5..1e-3; `alpha` {0.1, 0.5, 1.0}; `gamma` {0.5, 0.99}; `T` {2, 4}; `clip_norm` log-uniform 0.1..10; `max_iters` {100, 300, 600}; `forget_bs`, `retain_bs` giữ như cũ |
-| SalUn | `lr` log-uniform 1e-4..3e-2; `ratio` {0.3, 0.5, 0.7}; `max_steps` {100, 300, 600}; `forget_bs`, `retain_bs` giữ như cũ |
+| chung | `bn_mode` ∈ {train, eval} (kiểm tra giả thuyết BatchNorm ở chế độ train làm lệch thống kê; `eval` khóa BN trong lúc unlearn) |
+| NegGrad | `lr` log 1e-6..1e-3; `momentum` {0, 0.9}; `clip_norm` log 0.05..5; `forget_bs` {32, 64, 128}; `max_steps` {100, 300, 1000} |
+| SCRUB | `lr` log 1e-5..1e-3; `alpha` {0.01, 0.03, 0.1, 0.5}; `gamma` {0.5, 0.99}; `T` {2, 4}; `clip_norm` log 0.5..50; `max_iters` {100, 300, 600} |
+| SalUn | `lr` log 1e-6..1e-3; `ratio` {0.3, 0.5, 0.7}; `clip_norm` log 0.1..10 (mới); `max_steps` {100, 300, 600} |
 
-**Đầu ra:** `hparams.json` (bộ tốt nhất, cùng `n_trials`, `best_value`, hash commit), `optuna_trials_{method}.csv` (mọi trial: tham số, giá trị, trạng thái, `nan`), và đường `fa_cal` theo `rdrop` của bộ tốt nhất. Sau khi chọn (top-5, 3 seed, xem trên): ghi độ lệch giữa seed của bộ được chọn vào `summary.md`.
+**Chẩn đoán trước Optuna (5 phút, in vào `diag.md`):** (1) NegGrad trên ALL với lr mặc định cũ: in loss, norm gradient và retain acc mỗi bước (xem NaN bắt đầu ở đâu); (2) lr = 0 nhưng forward ở chế độ train 50 bước, đo retain acc (nếu tụt thì BN là nguyên nhân).
 
-**Quy tắc kiểm tra sau Optuna (dừng và báo, không tự chạy tiếp):**
-- tỉ lệ trial NaN > 50% hoặc bộ tốt nhất không đạt `fa_cal` thấp hơn O ít nhất 5 điểm: báo phương pháp đó là không tuning được, kèm bảng trial;
-- bộ tốt nhất nằm sát biên không gian tìm kiếm: báo và mở rộng biên một lần (ghi rõ).
+**Đầu ra:** `hparams.json`, `optuna_trials_{method}.csv`, đường Avg Gap theo checkpoint của bộ tốt nhất, `diag.md`. Sau khi chọn: lấy top-5, chạy lại 3 seed trên ALL (A), chọn bộ có Avg Gap trung bình thấp nhất không có seed NaN; ghi độ lệch giữa seed.
 
-**Chi phí:** thời gian Optuna là chi phí của thí nghiệm, **không** tính vào T_total/T_retrain (mục 7b), nhưng ghi riêng trong `timing.csv` (`step = optuna`) và báo trong `summary.md`.
+**Dừng và báo (không tự chạy tiếp) nếu:** tỉ lệ trial NaN > 50%; bộ tốt nhất không có Avg Gap thấp hơn của O ít nhất 20%; bộ tốt nhất sát biên không gian tìm kiếm (một lần mở biên, ghi rõ); trial mặc định REGUN tốt hơn mọi trial khác (ghi lại).
+
+**Chi phí:** Optuna là chi phí thí nghiệm, ghi riêng trong `timing.csv` (`step = optuna`), không tính vào T_total/T_retrain.
 
 ## 4. Metric (mỗi checkpoint)
 Reference là R (R2 để ước lượng sàn nhiễu). Tính trên F_test, tách nhóm `need` (s_main ≥ 0.5) và `noneed`, và theo `selected`/`unselected`.
@@ -132,14 +124,20 @@ Lưu mỗi checkpoint: logits F (500 × 100), logits 500 mẫu MIA-test và 500 
 Không so ở cùng số bước. Với mỗi (dataset, phương pháp, chiến lược): lấy checkpoint đầu tiên mà test acc giảm ≥ δ điểm, δ ∈ {0.5, 1, 2}; chưa đạt thì ghi "không đạt". Vẽ đường KL(R ‖ U) theo độ giảm test acc (Pareto) cho mọi chiến lược, mỗi phương pháp một hình. Khoảng tin cậy: bootstrap 2000 lần theo mẫu F_test, so ghép cặp giữa các chiến lược. Với chiến lược có 3 seed, báo cáo trung bình và khoảng giữa 3 seed.
 
 ## 6. Tiêu chí thành công (chốt trước khi chạy)
-Cho δ = 1 điểm (0.5 và 2 là phụ). Một "ô" là (dataset ∈ {A, B}) × (phương pháp ∈ {NegGrad, SCRUB, SalUn}), tổng 6 ô.
-- **P1:** KL(R ‖ U) của s_rs hoặc s_hybrid thấp hơn RAND cùng cỡ và thấp hơn conf_O, hiệu số có khoảng tin cậy không chứa 0.
-- **P2:** không tệ hơn ALL quá 10% khoảng (KL(R ‖ O) − sàn nhiễu) cùng ô. Biên 10% là đề xuất của mình; bạn chốt trước khi chạy.
-- **P3:** phần cải thiện = (KL_RAND − KL_S) / (KL_RAND − KL_ORACLE) ≥ 0.5.
+**Mục tiêu đã chốt (bạn xác nhận):** chọn lọc phải **tốt hơn ALL** ở cùng utility; **không** đòi U gần R, vì khoảng cách tới R với phương pháp xấp xỉ vốn rất lớn. R chỉ là mốc để đo, không phải đích.
+
+Cho δ = 1 điểm (0.5 và 2 là phụ). Một "ô" là (dataset ∈ {A, B}) × (phương pháp ∈ {NegGrad, SCRUB, SalUn}), tổng 6 ô, mỗi ô tính trên từng forget set rồi tổng hợp. Chỉ số chính: **KL(R ‖ U)** và **Avg Gap** (mục 4). Cả hai phải cùng chiều.
+- **P1 (chính): hơn ALL.** KL(R ‖ U) và Avg Gap của s_rs hoặc s_hybrid thấp hơn ALL, hiệu số có khoảng tin cậy không chứa 0, ở cùng δ.
+- **P2: hơn RAND cùng cỡ** (chứng tỏ lợi ích đến từ chọn đúng mẫu, không chỉ từ chọn ít mẫu hơn), cùng điều kiện khoảng tin cậy.
+- **P3 (chi phí):** T_total / T_retrain ≤ 0.30 (mục 7b). ALL chỉ tốn ≈ 0.006 retrain, nên phải ghi rõ s_rs đắt hơn ALL khoảng 40 lần và chất lượng hơn bao nhiêu.
+- **P4 (báo cáo, không phải điều kiện đạt):** so với conf_O (khoảng tin cậy ghép cặp). Nếu s_rs không hơn conf_O có ý nghĩa thì kết luận ghi là "chọn lọc giúp, còn R_s chưa chứng minh được hơn cách chọn theo confidence của O".
+- **Phụ:** (KL_RAND − KL_S) / (KL_RAND − KL_ORACLE) ≥ 0.5, tức là gần ORACLE.
 
 Đạt tổng thể nếu P1, P2, P3 cùng đúng ở **ít nhất 5 trong 6 ô**. Báo cáo từng ô; không loại ô nào ra sau khi thấy kết quả.
 
-Ba kết cục cần báo cáo trung thực: (a) đạt; (b) chọn lọc không hơn ALL ở cùng utility (lợi ích chỉ là bớt xử lý mẫu); (c) ORACLE cũng không hơn RAND (chọn mẫu không quan trọng với bài toán này).
+Kết cục cần báo cáo trung thực: (a) đạt; (b) chọn lọc không hơn ALL ở cùng utility; (c) ORACLE cũng không hơn RAND (chọn mẫu không quan trọng); (d) hơn ALL nhưng không hơn conf_O (P4).
+
+Lưu ý: khi F gần như toàn mẫu cần quên (B: khoảng 80% need), ALL gần giống tập chọn, nên lợi ích dự kiến nhỏ hơn ở B so với A. Điều này không phải lỗi thiết kế, cần ghi nhận khi diễn giải.
 
 ## 7. Run và chi phí
 Mỗi ô: ALL (1) + s_rs (3) + s_hybrid (3) + RAND (6) + conf_O (1) + ORACLE (1) = 15 run. Sáu ô là 90 run. Mình chưa có số đo thời gian một run (SCRUB và SalUn thường nặng hơn NegGrad); **đo run đầu tiên mỗi phương pháp, in ước lượng tổng và so với quota Kaggle trước khi chạy tiếp.** Nếu quota không đủ, giảm theo thứ tự: chạy 1 seed R_s thay cho 3 (ghi rõ), rồi chỉ chạy dataset A trước. Không tự bỏ ô sau khi thấy kết quả.
@@ -180,6 +178,6 @@ Kiểm tra tự động: smoke 1 bước đầu pipeline (`smoke = False` ở b�
 ## 9. Giới hạn cần ghi
 - **Không phải xóa theo yêu cầu quyền riêng tư.** Mẫu không được chọn vẫn nằm trong dữ liệu đã train; "không cần quên" chỉ nghĩa là đầu ra của O gần R trên mẫu đó. Kiểm tra membership ở mục 4 là bước an toàn tối thiểu, không phải chứng nhận.
 - "Cần quên" định nghĩa bằng KL với ngưỡng 0.5 từ R và R2; θ hiệu chuẩn bằng chúng. Ngoài thực tế cần một quy tắc khác (ví dụ chọn theo hạng cố định ở phụ lục mục 2); chưa kiểm chứng.
-- Siêu tham số tìm trên A bằng một seed và một mục tiêu (quên nhiều nhất trong ngân sách utility), dùng lại cho B; có thể không tối ưu cho B hoặc cho mục tiêu khác. Mục tiêu không biết R nên có thể chọn bộ quên quá mức.
+- Siêu tham số tìm trên A, chiến lược ALL, một seed, theo Avg Gap tới R (có dùng R, như các benchmark), dùng lại cho B; có thể thiên về cấu hình hợp với ALL và không tối ưu cho B. Quy trình triển khai không có R nên không áp dụng cách tuning này.
 - Ba forget set mỗi dataset nếu chạy hết mục 8 (không phải ba model O độc lập hoàn toàn: cùng recipe, khác tập F và seed); một model O, siêu tham số chọn trên ALL nên có thể bất lợi cho chiến lược khác.
 - Điểm chọn (s_rs, s_hybrid) được phát hiện sau khi xem kết quả v2; v3 là lần kiểm chứng đầu tiên trên nhiệm vụ unlearn thật.
