@@ -272,7 +272,9 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, total_steps=None, eval_fn=No
             ck_loss.append(float(np.mean(recent)))
             ck_time.append(t_train)
             recent = []
-            if method == "neggrad" and ev["retain_acc"] < cks[0]["retain_acc"] - C.V3_NEGGRAD_RETAIN_DROP:
+            ra_cur = ev.get("retain_acc", ev.get("ra"))
+            ra_0 = cks[0].get("retain_acc", cks[0].get("ra"))
+            if method == "neggrad" and ra_cur is not None and ra_0 is not None and ra_cur < ra_0 - C.V3_NEGGRAD_RETAIN_DROP:
                 stop = "retain_drop"                      # kiểm tra tại MỌI checkpoint
                 break
             if on_ckpt is not None:

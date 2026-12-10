@@ -280,7 +280,7 @@ class Tuner:
                 ref_l = l_R_cal if l_R_cal is not None else getattr(self, "logits_R_cal", lf_cal)
                 kl = float(kl_full(ref_l, lf_cal).mean()) if finite else float("nan")
 
-            return dict(ua=ua, ra=ra, ta=ta, mia=mia, kl=kl, logits_F_cal=lf_cal,
+            return dict(ua=ua, ra=ra, ta=ta, mia=mia, kl=kl, retain_acc=ra, test_acc=ta, logits_F_cal=lf_cal,
                         logits_mia_test=l_mia_t, logits_mia_retain=l_mia_r, finite=finite)
         return eval_fn
 
