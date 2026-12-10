@@ -134,7 +134,7 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, total_steps=None, eval_fn=No
     total = int(total_steps or total_steps_of(method, hp))
     sched = ckpt_schedule(total)
     sched_set = set(sched)
-    eval_fn = eval_fn or eval_model
+    eval_fn = eval_fn or (lambda m: eval_model(m, ctx))
     pos = torch.as_tensor(np.where(forget_mask)[0], device=dev)
     f_ids = d.F_ids[pos]
     f_lab = d.train_label[f_ids]
