@@ -13,10 +13,10 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from src import config as C                                                           # noqa: E402
-from src.evaluate_v3 import (ExpData, at_delta, boot_diff, boot_idx, cell_criteria, t_select)  # noqa: E402
+from src.evaluate_v3 import (ExpData, at_delta, boot_diff, boot_idx, cell_criteria, invalid_runs, t_select)  # noqa: E402
 from src.metrics_v3 import (activation_distance, binary_kl, js_divergence, leak_overforget,   # noqa: E402
                             membership_auc, mia_efficacy)
-from src.select_v3 import balanced_accuracy_threshold, family_of, make_selection, strategy_ids  # noqa: E402
+from src.select_v3 import balanced_accuracy_threshold, family_of, make_selection, seed_of, strategy_ids  # noqa: E402
 
 
 def _df(n=500, seed=0):
@@ -31,20 +31,25 @@ def _df(n=500, seed=0):
 
 
 def test_strategies():
-    p1, p2, ex = strategy_ids()
+    p1, p2, p3 = strategy_ids()
     ids = p1 + p2
-    assert len(ids) == 15 and len(set(ids)) == 15 and ex == []
-    assert len(strategy_ids(True)[2]) == 12
-    assert family_of("ALL") == "ALL" and family_of("conf_O") == "conf_O"
+    assert len(ids) == 15 and len(set(ids)) == 15
+    assert p3 == ["ALL_k1", "ALL_k2", "conf_O_k1", "conf_O_k2"], "ALL và conf_O thêm seed 1, 2 (mục 8)"
+    assert len(strategy_ids(True)[2]) == 4 + 12
+    assert family_of("ALL") == "ALL" and family_of("ALL_k1") == "ALL" and family_of("conf_O") == "conf_O"
+    assert family_of("conf_O_k2") == "conf_O" and family_of("ORACLE") == "ORACLE"
     assert family_of("s_rs_k2") == "s_rs" and family_of("RAND_s_hybrid_k1") == "RAND_s_hybrid"
     assert family_of("s_hybrid_top100_k0") == "s_hybrid_top100"
-    assert len(C.V3_METHODS) * 15 * 2 == 90
+    assert seed_of("ALL") == 0 and seed_of("ALL_k2") == 2 and seed_of("s_rs_k1") == 1
+    assert len(C.V3_METHODS) * len(ids) * 2 == 90, "90 run của bước 2"
+    assert len(C.V3_METHODS) * (len(ids) + len(p3)) * 2 == 114, "114 run sau bước 3"
 
 
 def test_selection():
     df = _df()
     masks, info = make_selection(df)
-    assert set(masks) == set(strategy_ids()[0] + strategy_ids()[1])
+    assert set(masks) == set(strategy_ids()[0] + strategy_ids()[1] + strategy_ids()[2])
+    assert np.array_equal(masks["ALL_k1"], masks["ALL"]) and np.array_equal(masks["conf_O_k2"], masks["conf_O"])
     assert masks["ALL"].all() and len(masks["ALL"]) == 500
     assert (masks["ORACLE"] == (df.s_main.to_numpy() >= 0.5)).all()
     for S in ("s_rs", "s_hybrid"):
@@ -152,7 +157,8 @@ def test_cost():
     ex = _fake_ex()
     assert t_select("ALL", ex) == (0.0, 0.0) and t_select("RAND_s_rs_k1", ex) == (0.0, 0.0)
     assert t_select("ORACLE", ex) == (None, None), "ORACLE không có chi phí hợp lệ"
-    assert t_select("conf_O", ex) == (0.5, 0.5)
+    assert t_select("conf_O", ex) == (0.5, 0.5) and t_select("conf_O_k2", ex) == (0.5, 0.5)
+    assert t_select("ALL_k1", ex) == (0.0, 0.0)
     one, three = t_select("s_rs_k1", ex)
     assert one == 220.0 + 0.5 and three == 630.0 + 3 * 0.5, (one, three)
     one, three = t_select("s_hybrid_k0", ex)
@@ -205,24 +211,92 @@ def test_fixed_indices():
 
 
 def test_budget():
-    import time
     import run_v3
     b = run_v3.Budget(None)
     b.before("x")                                            # không giới hạn: không bao giờ dừng
-    b = run_v3.Budget(1.0 / 3600)                            # ngân sách 1 giây
-    b.after("train_main", 10.0)
+    assert b.remaining() == float("inf")
+    b = run_v3.Budget(0.4)                                   # còn 24 phút < 30 phút: không bắt đầu bước mới
     try:
         b.before("train_main")
     except run_v3.OutOfTime:
         pass
     else:
-        raise AssertionError("phải dừng khi ước tính vượt ngân sách")
-    b.before("never_seen")                                   # loại run chưa từng đo: chưa có ước tính
-    time.sleep(0)
+        raise AssertionError("còn dưới 30 phút phải dừng")
+    b = run_v3.Budget(12.0)
+    b.before("never_seen")                                   # còn nhiều, chưa có ước tính: chạy
+    b.after("train_main", 12 * 3600)
+    try:
+        b.before("train_main")
+    except run_v3.OutOfTime:
+        pass
+    else:
+        raise AssertionError("ước tính vượt phần còn lại phải dừng")
+
+
+def test_schedule_and_steps():
+    from src.unlearn import ckpt_schedule, distill_kl, total_steps_of
+    s = ckpt_schedule(10000)
+    assert len(s) == C.V3_MAX_CKPT == 60
+    assert s[:10] == list(range(1, 11)), "mỗi 1 bước trong 10 bước đầu"
+    assert s[10:12] == [15, 20] and 100 in s and s[s.index(100) + 1] == 125, "mỗi 5 bước tới 100, sau đó mỗi 25"
+    assert all(b > a for a, b in zip(s, s[1:])) and s[-1] == 100 + 25 * (60 - 28)
+    assert ckpt_schedule(12) == list(range(1, 11)), "không vượt tổng số bước"
+    assert ckpt_schedule(100)[-1] == 100 and len(ckpt_schedule(100)) == 28
+    assert total_steps_of("neggrad", dict(max_steps=300)) == 300 and total_steps_of("salun", dict(max_steps=100)) == 100
+    assert total_steps_of("scrub", dict(max_iters=300)) == 600
+    import torch
+    t = torch.zeros(4, 100)
+    t[:, 0] = 1000.0                                          # xác suất teacher gần như one-hot: có phần tử 0 chính xác
+    st = torch.randn(4, 100)
+    v = distill_kl(st, t, 4.0)
+    assert torch.isfinite(v) and v >= 0, "KL qua log_softmax, không log(0)"
+
+
+def test_tune_helpers():
+    from src.tune_v3 import SPACE, boundary_hits, build_hp, extend_bounds, sample_params
+
+    class Fake:                                               # trial giả: lấy giá trị giữa/đầu danh sách
+        def suggest_float(self, name, lo, hi, log=False):
+            assert log and lo < hi
+            return (lo * hi) ** 0.5
+        def suggest_categorical(self, name, choices):          # noqa: E301
+            return choices[-1]
+    for m, keys in (("neggrad", {"lr", "momentum", "weight_decay", "clip_norm", "forget_bs", "max_steps"}),
+                    ("scrub", {"lr", "momentum", "weight_decay", "T", "alpha", "gamma", "clip_norm", "max_iters", "forget_bs", "retain_bs"}),
+                    ("salun", {"lr", "momentum", "weight_decay", "ratio", "forget_bs", "retain_bs", "max_steps"})):
+        hp = build_hp(m, sample_params(m, Fake(), SPACE))
+        assert set(hp) == keys, (m, set(hp) ^ keys)
+    assert SPACE["neggrad"]["lr"] == (1e-6, 1e-3) and SPACE["scrub"]["lr"] == (1e-5, 1e-3) and SPACE["salun"]["lr"] == (1e-4, 3e-2)
+    assert SPACE["neggrad"]["clip_norm"] == (0.1, 10.0) and "clip_norm" not in SPACE["salun"]
+    assert boundary_hits("neggrad", dict(lr=1.0001e-6, clip_norm=1.0), SPACE) == {"lr": "low"}
+    assert boundary_hits("neggrad", dict(lr=9.9e-4, clip_norm=9.9), SPACE) == {"lr": "high", "clip_norm": "high"}
+    assert boundary_hits("salun", dict(lr=1e-3), SPACE) == {}
+    nb = extend_bounds(SPACE, "neggrad", {"lr": "low", "clip_norm": "high"})
+    assert nb["neggrad"]["lr"] == (1e-7, 1e-3) and nb["neggrad"]["clip_norm"] == (0.1, 100.0)
+    assert SPACE["neggrad"]["lr"] == (1e-6, 1e-3), "không sửa tại chỗ"
+    assert C.V3_OPTUNA == dict(neggrad=dict(n=300, minutes=30), scrub=dict(n=200, minutes=60), salun=dict(n=150, minutes=90))
+
+
+def test_invalid_runs():
+    import json
+    root = tempfile.mkdtemp()
+
+    def mk(sid, stop, n_ckpt):
+        d = os.path.join(root, "A", "unlearn", "neggrad", sid)
+        os.makedirs(d)
+        open(os.path.join(d, "DONE"), "w").close()
+        json.dump(dict(stop_reason=stop, n_ckpt=n_ckpt), open(os.path.join(d, "log.json"), "w"))
+    mk("ALL", "max_steps", 20)
+    mk("ORACLE", "nan", 12)                                   # NaN nhưng có checkpoint hữu hạn: vẫn INVALID
+    mk("s_rs_k0", "retain_drop", 0)                           # 0 checkpoint: INVALID
+    mk("s_rs_k1", "max_steps", 30)
+    assert invalid_runs(root, "A", "neggrad") == (2, 4)
+    assert invalid_runs(root, "B", "neggrad") == (0, 0)
 
 
 NO_GPU_TESTS = [test_strategies, test_selection, test_metrics, test_mia_efficacy, test_at_delta, test_cost,
-                test_criteria, test_fixed_indices, test_budget]
+                test_criteria, test_fixed_indices, test_budget, test_invalid_runs, test_tune_helpers]
+TORCH_TESTS = [test_schedule_and_steps]
 
 
 def test_unlearn_methods(device):
@@ -249,22 +323,41 @@ def test_unlearn_methods(device):
     mask = np.zeros(40, bool)
     mask[:12] = True
     ref = eval_model(load_model(O_path, device), ctx)
-    assert ref["logits_mia_test"].shape == (100, 100) and ref["logits_mia_retain"].shape == (100, 100)
+    assert ref["logits_mia_test"].shape == (100, 100) and ref["logits_mia_retain"].shape == (100, 100) and ref["finite"]
     for method in C.V3_METHODS:
         hp = dict(C.V3_HPARAMS[method])
-        r = run_unlearn(method, hp, ctx, mask, 0, steps=3, every=1)
-        assert r["logits_F"].shape == (4, 40, 100) and len(r["steps"]) == 4 and r["steps"][0] == 0
-        assert r["logits_mia_test"].shape == (4, 100, 100) and r["logits_mia_retain"].shape == (4, 100, 100)
+        r = run_unlearn(method, hp, ctx, mask, 0, total_steps=3)
+        assert list(r["steps"]) == [0, 1, 2, 3], "lịch dày: mỗi bước trong 10 bước đầu"
+        assert r["logits_F"].shape == (4, 40, 100) and r["logits_mia_test"].shape == (4, 100, 100)
         assert np.allclose(r["logits_F"][0], ref["logits_F"], atol=1e-4), "checkpoint 0 phải là O"
-        assert np.isfinite(r["logits_F"]).all()
-        assert not np.allclose(r["logits_F"][-1], r["logits_F"][0]), f"{method}: model phải thay đổi"
+        assert np.isfinite(r["logits_F"]).all() and r["stop_reason"] == "max_steps"
         tc = r["train_seconds_cum"]
         assert len(tc) == 4 and (np.diff(tc) >= 0).all() and tc[-1] > 0, "thời gian train tích lũy không giảm"
         assert tc[-1] <= r["seconds"] + 1e-6
         if method == "salun":
             assert r["extra"]["unmasked_params_changed"] == 0, "chỉ trọng số trong mặt nạ được đổi"
             assert abs(r["extra"]["mask_kept_fraction"] - hp["ratio"]) < 0.01
-    r = run_unlearn("neggrad", {**C.V3_HPARAMS["neggrad"], "lr": 5.0}, ctx, mask, 0, steps=40, every=1)
+    # lr đủ lớn thì model phải đổi (không bị kẹt do clip hay AMP)
+    big = {**C.V3_HPARAMS["neggrad"], "lr": 1e-2}
+    r = run_unlearn("neggrad", big, ctx, mask, 0, total_steps=3)
+    assert not np.allclose(r["logits_F"][-1], r["logits_F"][0]), "model phải thay đổi"
+    # bảo vệ NaN: dừng, GIỮ checkpoint hữu hạn gần nhất
+    calls = {"n": 0}
+
+    def bad_eval(model):
+        ev = eval_model(model, ctx)
+        calls["n"] += 1
+        if calls["n"] == 3:                                   # lần 1 = bước 0, lần 2 = bước 1, lần 3 = bước 2 -> NaN
+            ev["finite"] = False
+        return ev
+    r = run_unlearn("neggrad", C.V3_HPARAMS["neggrad"], ctx, mask, 0, total_steps=5, eval_fn=bad_eval)
+    assert r["stop_reason"] == "nan" and list(r["steps"]) == [0, 1] and np.isfinite(r["logits_F"]).all()
+    # hook cho Optuna: dừng sớm
+    r = run_unlearn("neggrad", C.V3_HPARAMS["neggrad"], ctx, mask, 0, total_steps=5,
+                    on_ckpt=lambda step, ev, cks: "pruned_test" if step == 2 else None)
+    assert r["stop_reason"] == "pruned_test" and list(r["steps"]) == [0, 1, 2]
+    # NegGrad dừng khi retain acc giảm quá 5 điểm (kiểm tra tại mọi checkpoint)
+    r = run_unlearn("neggrad", {**C.V3_HPARAMS["neggrad"], "lr": 5.0, "clip_norm": 1000.0}, ctx, mask, 0, total_steps=40)
     assert r["stop_reason"] in ("retain_drop", "nan", "max_steps")
     m = load_model(O_path, device)
     _, kept = salun_mask(m, ctx, T(np.arange(12)), T(labels[:12]), 0.3)
@@ -275,32 +368,47 @@ def run_all(device=None):
     for fn in NO_GPU_TESTS:
         fn()
         print(f"  PASS {fn.__name__}")
+    try:
+        import torch  # noqa: F401
+        have_torch = True
+    except ImportError:
+        have_torch = False
+    if have_torch:
+        for fn in TORCH_TESTS:
+            fn()
+            print(f"  PASS {fn.__name__}")
     if device is not None:
         test_unlearn_methods(device)
         print("  PASS test_unlearn_methods")
     print("tests v3: tất cả pass")
 
 
-def check_outputs(root, datasets=("A", "B")):
-    """Sau một lần chạy: đủ file và đủ 90 run (15 chiến lược x 3 phương pháp x 2 dataset)."""
+def check_outputs(out, datasets=("A", "B"), forget_sets=(0,)):
+    """Sau một lần chạy: đủ file và đủ run (19 chiến lược x 3 phương pháp x dataset x forget set)."""
     from src.evaluate_v3 import run_done
-    for ds in datasets:
-        d = os.path.join(root, ds)
-        for f in ("selection.npz", "selection.json", "reference.npz", "retain_eval.npy", "mia_test_idx.npy",
-                  "mia_retain_idx.npy", "scores.csv", "timing_ref.json", f"split_{ds}.npz"):
-            assert os.path.exists(os.path.join(d, f)), f"[{ds}] thiếu {f}"
-        for step in ("split", "main", "rs", "scores", "unlearn_neggrad", "unlearn_scrub", "unlearn_salun"):
-            assert os.path.exists(os.path.join(d, f"DONE_{step}")), f"[{ds}] thiếu DONE_{step}"
-        for method in C.V3_METHODS:
-            for sid in sum(strategy_ids(), []):
-                assert run_done(root, ds, method, sid), f"[{ds}/{method}] thiếu {sid}"
-                z = np.load(os.path.join(d, "unlearn", method, sid, "ckpts.npz"))
-                assert z["logits_F"].shape[1:] == (500, 100) and z["logits_mia_test"].shape[1:] == (500, 100)
-                assert len(z["steps"]) == len(z["test_acc"]) == len(z["train_seconds_cum"])
-    for f in ("summary.md", "report.md", "report_table.csv", "criteria_v3.csv", "timing.csv", "hparams.json"):
-        assert os.path.getsize(os.path.join(root, f)) > 0, f
-    for m in C.V3_METHODS:
-        assert os.path.exists(os.path.join(root, "figures", f"pareto_{m}.png")), m
+    for fs in forget_sets:
+        root = os.path.join(out, f"fs{fs}")
+        for ds in datasets:
+            d = os.path.join(root, ds)
+            for f in ("selection.npz", "selection.json", "reference.npz", "retain_eval.npy", "mia_test_idx.npy",
+                      "mia_retain_idx.npy", "scores.csv", "timing_ref.json", f"split_{ds}.npz"):
+                assert os.path.exists(os.path.join(d, f)), f"[fs{fs}/{ds}] thiếu {f}"
+            for step in ("split", "scores", "unlearn_neggrad", "unlearn_scrub", "unlearn_salun",
+                         "extra_neggrad", "extra_scrub", "extra_salun"):
+                assert os.path.exists(os.path.join(d, f"DONE_{step}")), f"[fs{fs}/{ds}] thiếu DONE_{step}"
+            for method in C.V3_METHODS:
+                for sid in sum(strategy_ids(), []):
+                    assert run_done(root, ds, method, sid), f"[fs{fs}/{ds}/{method}] thiếu {sid}"
+                    z = np.load(os.path.join(d, "unlearn", method, sid, "ckpts.npz"))
+                    assert z["logits_F"].shape[1:] == (500, 100) and z["logits_mia_test"].shape[1:] == (500, 100)
+                    assert len(z["steps"]) == len(z["test_acc"]) == len(z["train_seconds_cum"])
+    for f in ("summary.md", "criteria_v3.csv", "timing.csv", "hparams.json"):
+        assert os.path.getsize(os.path.join(out, f)) > 0, f
+    for fs in forget_sets:
+        for f in (f"report_fs{fs}.md", f"report_table_fs{fs}.csv"):
+            assert os.path.getsize(os.path.join(out, f)) > 0, f
+        for m in C.V3_METHODS:
+            assert os.path.exists(os.path.join(out, f"figures_fs{fs}", f"pareto_{m}.png")), m
     print("check_outputs v3: pass")
 
 

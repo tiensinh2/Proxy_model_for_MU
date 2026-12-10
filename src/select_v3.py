@@ -13,19 +13,26 @@ def _stop(msg):
     raise SystemExit(4)
 
 
-# Thứ tự chiến lược: pha 1 (ALL, ORACLE, RAND) rồi cổng ORACLE >= RAND, pha 2 (s_rs, s_hybrid, conf_O).
+# Thứ tự chiến lược: pha 1 (ALL, ORACLE, RAND) rồi cổng ORACLE >= RAND, pha 2 (s_rs, s_hybrid, conf_O: 90 run cho cả hai dataset
+# và ba phương pháp), pha 3 (seed 1, 2 của ALL và conf_O, mục 8; cộng top-m nếu --extras).
 def strategy_ids(extras=False):
     phase1 = ["ALL", "ORACLE"] + [f"RAND_{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in C.V3_SEEDS]
     phase2 = [f"{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in C.V3_SEEDS] + ["conf_O"]
-    ex = [f"{s}_top{m}_k{k}" for s in ("s_rs", "s_hybrid") for m in C.V3_TOPM for k in C.V3_SEEDS] if extras else []
-    return phase1, phase2, ex
+    phase3 = [f"{b}_k{k}" for b in ("ALL", "conf_O") for k in C.V3_SEEDS[1:]]
+    if extras:
+        phase3 += [f"{s}_top{m}_k{k}" for s in ("s_rs", "s_hybrid") for m in C.V3_TOPM for k in C.V3_SEEDS]
+    return phase1, phase2, phase3
 
 
 def family_of(sid):
-    """ALL, ORACLE, conf_O là một run; còn lại gom theo seed: 'RAND_s_rs', 's_rs', 's_hybrid_top100'..."""
-    if sid in ("ALL", "ORACLE", "conf_O"):
-        return sid
-    return sid.rsplit("_k", 1)[0]
+    """Gom theo họ chiến lược: bỏ hậu tố seed _k<digit>: 's_rs_k2' -> 's_rs', 'ALL_k1' -> 'ALL', 'conf_O' -> 'conf_O'."""
+    base, sep, k = sid.rpartition("_k")
+    return base if sep and k.isdigit() else sid
+
+
+def seed_of(sid):
+    base, sep, k = sid.rpartition("_k")
+    return int(k) if sep and k.isdigit() else 0
 
 
 def balanced_accuracy_threshold(score, label, cal):
@@ -82,6 +89,9 @@ def make_selection(df, extras=False):
                          tnr_test=float((~m & ~label)[test].sum() / max((~label)[test].sum(), 1)))
 
     add_threshold("conf_O", df["s_conf_O"].to_numpy())
+    for k in C.V3_SEEDS[1:]:                                       # seed unlearn phụ: cùng tập, chỉ khác seed chạy
+        masks[f"ALL_k{k}"] = masks["ALL"].copy()
+        masks[f"conf_O_k{k}"] = masks["conf_O"].copy()
     for si, (S, pre) in enumerate((("s_rs", "om_p_Rs"), ("s_hybrid", "kl_RsO"))):
         for k in C.V3_SEEDS:
             score = df[f"{pre}__{C.V3_RS_VARIANT}__s{k}"].to_numpy()

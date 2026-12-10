@@ -8,7 +8,7 @@ import pandas as pd
 from . import config as C
 from .metrics_v3 import activation_distance, js_divergence, leak_overforget, membership_auc, mia_efficacy
 from .scores import kl_full, log_softmax
-from .select_v3 import family_of, load_selection, strategy_ids
+from .select_v3 import family_of, load_selection, seed_of, strategy_ids
 
 METHODS = C.V3_METHODS
 
@@ -130,18 +130,31 @@ def at_delta(run, ex, delta, sel):
 def t_select(sid, ex):
     """(một seed, ba seed) thời gian chọn, giây. ALL/RAND = 0; ORACLE = None (không có chi phí hợp lệ)."""
     tm = ex.timing
-    if sid == "ALL" or sid.startswith("RAND_"):
+    fam = family_of(sid)
+    if fam == "ALL" or fam.startswith("RAND_"):
         return 0.0, 0.0
-    if sid == "ORACLE":
+    if fam == "ORACLE":
         return None, None
-    if sid == "conf_O":
+    if fam == "conf_O":
         return tm["infer_O"], tm["infer_O"]
-    S, k = sid.rsplit("_k", 1)
+    k = sid.rsplit("_k", 1)[1]
     t_rs = {int(a): b for a, b in tm["train_rs"].items()}
-    extra_o = tm["infer_O"] if S == "s_hybrid" else 0.0
+    extra_o = tm["infer_O"] if fam == "s_hybrid" else 0.0
     one = t_rs[int(k)] + tm["infer_Rs"] + extra_o
     three = sum(t_rs.values()) + len(t_rs) * tm["infer_Rs"] + extra_o
     return one, three
+
+
+def invalid_runs(root, exp, method, extras=False):
+    """(số run NaN hoặc 0 checkpoint, số run đã xong) của một ô; ghi `INVALID (n/N run NaN)` ở summary."""
+    n_bad = n = 0
+    for sid in sum(strategy_ids(extras), []):
+        p = os.path.join(run_path(root, exp, method, sid), "log.json")
+        if run_done(root, exp, method, sid) and os.path.exists(p):
+            lg = json.load(open(p))
+            n += 1
+            n_bad += int(lg.get("stop_reason") == "nan" or lg.get("n_ckpt", 0) == 0)
+    return n_bad, n
 
 
 def family_stats(root, exp, method, fam, ex, delta, extras=False):
@@ -320,20 +333,18 @@ def _cost(r, k):
 TABLE_COLS = ["ua", "ra", "ta", "mia", "avg_gap", "kl", "leak", "over", "js", "act_dist"]
 
 
-def write_reports(root, exps, results, rows, p2_margin, flags, extras=False):
-    """summary.md (cờ, kết luận theo ô, chi phí) và report.md (bảng đầy đủ)."""
-    S_ = ["# Summary v3: unlearn chọn lọc\n",
-          "Chỉ số liệu đã chạy. Đánh giá chính trên toàn bộ F_test (250 mẫu); θ hiệu chuẩn trên F_cal. "
-          "So sánh ở cùng utility: checkpoint đầu tiên mà TA giảm >= δ điểm.\n",
-          f"- Biên P2 = {p2_margin:.2f}; δ chính = {C.V3_PRIMARY_DELTA} điểm; P3 >= {C.V3_P3_MIN}; "
-          f"yêu cầu >= {C.V3_CELLS_REQUIRED}/6 ô; trần chi phí T_total/T_retrain <= {C.V3_COST_MAX}.",
-          "- Mẫu F không thuộc tập unlearn không tham gia (không là forget, không là retain).\n",
-          "## Cờ (chỉ gắn cờ, không dừng)\n"]
-    S_ += [f"- {f}" for f in flags] if flags else ["- không có cờ"]
-    S_ += ["", "## Kết luận theo ô (δ chính)\n",
-           "| ô | s_rs | s_hybrid | đạt P1-P3 | có lợi chi phí (P1-P3 và <= 0.30) | ghi chú |", "|---|---|---|---|---|---|"]
-    n_pass = n_eval = 0
+def cell_table_lines(results):
+    """Bảng kết luận theo ô; trả (dòng, số ô đạt, số ô đánh giá được, số ô INVALID)."""
+    L = ["| ô | s_rs | s_hybrid | đạt P1-P3 | có lợi chi phí (P1-P3 và <= 0.30) | ghi chú |", "|---|---|---|---|---|---|"]
+    n_pass = n_eval = n_inv = 0
     for (exp, method), cr in results.items():
+        inv = cr.get("invalid", (0, 0))
+        if inv[0] > 0:
+            n_inv += 1
+            L.append(f"| {exp}/{method} | INVALID ({inv[0]}/{inv[1]} run NaN) | INVALID | INVALID | INVALID | "
+                     "phương pháp có run NaN hoặc 0 checkpoint: không dùng kết quả của ô này |")
+            continue
+
         def lab(S, cr=cr):
             r = cr["per_S"][S]
             if not r["evaluable"]:
@@ -345,34 +356,16 @@ def write_reports(root, exps, results, rows, p2_margin, flags, extras=False):
             notes.append("(c) ORACLE không hơn RAND")
         if cr.get("evaluable") and cr["not_better_than_all"]:
             notes.append("(b) chọn lọc không hơn ALL")
-        S_.append(f"| {exp}/{method} | {lab('s_rs')} | {lab('s_hybrid')} | "
-                  f"{'ĐẠT' if cr.get('cell_pass') else ('KHÔNG ĐẠT' if cr.get('evaluable') else 'chưa đủ')} | "
-                  f"{'có' if cr.get('cell_beneficial') else ('không' if cr.get('evaluable') else 'chưa đủ')} | {'; '.join(notes)} |")
+        L.append(f"| {exp}/{method} | {lab('s_rs')} | {lab('s_hybrid')} | "
+                 f"{'ĐẠT' if cr.get('cell_pass') else ('KHÔNG ĐẠT' if cr.get('evaluable') else 'chưa đủ')} | "
+                 f"{'có' if cr.get('cell_beneficial') else ('không' if cr.get('evaluable') else 'chưa đủ')} | {'; '.join(notes)} |")
         n_eval += int(bool(cr.get("evaluable")))
         n_pass += int(bool(cr.get("cell_pass")))
-    done_all = len(results) == 6 and n_eval == 6
-    S_.append(f"\nSố ô đạt P1-P3: {n_pass}/6 (đánh giá được: {n_eval}/6). " +
-              ("**Đạt tổng thể (a)**." if done_all and n_pass >= C.V3_CELLS_REQUIRED else
-               "**Không đạt tổng thể.**" if done_all else "Chưa đủ 6 ô để kết luận tổng thể; không loại ô nào."))
-    S_.append("\nCell đạt nếu tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3. P1: KL(R||U) thấp hơn RAND cùng cỡ và conf_O, "
-              "CI hiệu số (ghép cặp) không chứa 0. P2: KL_S <= KL_ALL + biên x (KL(R||O) - sàn nhiễu). "
-              "P3: (KL_RAND - KL_S) / (KL_RAND - KL_ORACLE) >= 0.5. Chi phí xét theo T_select một seed R_s (cách dùng thực tế); "
-              "cột ba seed nằm trong `report.md`. Ba kết cục: (a) đạt; (b) chọn lọc không hơn ALL ở cùng utility; (c) ORACLE không hơn RAND.\n")
-    S_.append("**Hai cách đọc chi phí (không chọn cách đẹp hơn):** θ được hiệu chuẩn bằng R và R2 (cần retrain đầy đủ); chi phí đó KHÔNG nằm trong "
-              "T_total vì là chi phí của thí nghiệm. Vì vậy T_total/T_retrain là chi phí của một quy trình cần một quy tắc chọn θ không cần R "
-              "(ví dụ hạng cố định, chưa kiểm chứng). ORACLE cần R và s_main nên không có chi phí hợp lệ, chỉ làm mốc chất lượng.\n")
-    S_ += ["## Giới hạn (mục 9)\n",
-           "- Không phải xóa theo yêu cầu quyền riêng tư: mẫu không được chọn vẫn nằm trong dữ liệu đã train; \"không cần quên\" chỉ nghĩa là đầu ra "
-           "của O gần R trên mẫu đó. MIA và AUROC membership là bước an toàn tối thiểu, không phải chứng nhận.",
-           "- \"Cần quên\" định nghĩa bằng KL với ngưỡng 0.5 từ R và R2; θ hiệu chuẩn bằng chúng, ngoài thực tế không có.",
-           "- Một forget set mỗi dataset, một model O. Siêu tham số mặc định không chỉnh riêng nên có thể làm một phương pháp trông yếu.",
-           "- s_rs và s_hybrid được phát hiện sau khi xem kết quả v2; v3 là lần kiểm chứng đầu tiên trên unlearn thật.",
-           "- Mốc so sánh là checkpoint đầu tiên đạt δ (bội của 50 bước), nên có thể vượt δ một chút.",
-           "- TA tính trên test trừ 500 mẫu MIA-test (không giao nhau)."]
-    with open(os.path.join(root, "summary.md"), "w", encoding="utf-8") as fh:
-        fh.write("\n".join(S_) + "\n")
+    return L, n_pass, n_eval, n_inv
 
-    L = ["# Report v3: bảng đầy đủ\n"]
+
+def write_report_md(path, exps, results, rows, extras=False, title="Report v3: bảng đầy đủ"):
+    L = [f"# {title}\n"]
     for exp, ex in exps.items():
         L += [f"## Tham chiếu, dataset {exp}\n",
               "| model | " + " | ".join(TABLE_COLS) + " | UA clean (B) |", "|---|" + "---|" * (len(TABLE_COLS) + 1)]
@@ -389,9 +382,10 @@ def write_reports(root, exps, results, rows, p2_margin, flags, extras=False):
                 L.append(f"| {sid} | {_f(i['theta'], 5)} | {_f(i['ba_cal'], 3)} | {_f(i['ba_test'], 3)} | {i['n_selected']} | "
                          f"{i['n_selected_test']} | {_f(i['tpr_test'], 3)} | {_f(i['tnr_test'], 3)} |")
         L.append("")
-    head = ([c.upper() if c in ("ua", "ra", "ta", "mia") else c for c in TABLE_COLS])
+    head = [c.upper() if c in ("ua", "ra", "ta", "mia") else c for c in TABLE_COLS]
     for (exp, method), cr in results.items():
-        L += [f"## {exp} / {method}\n",
+        inv = cr.get("invalid", (0, 0))
+        L += [f"## {exp} / {method}" + (f"  **INVALID ({inv[0]}/{inv[1]} run NaN)**" if inv[0] else "") + "\n",
               f"KL(R||O) = {_f(cr['kl0'])}; sàn nhiễu KL(R||R2) = {_f(cr['floor'])}; khoảng cách = {_f(cr['gap'])}.\n"]
         for S, r in cr["per_S"].items():
             if not r["evaluable"]:
@@ -418,80 +412,191 @@ def write_reports(root, exps, results, rows, p2_margin, flags, extras=False):
                          f"{_f(r.get('auroc_unsel'), 3)} / {_f(r.get('auroc_unsel_R'), 3)} | {_f(r.get('tsel1_med'), 3)} | "
                          f"{_f(r.get('tunl_med'), 3)} | {_cost(r, 'cost1')} | {_f(r.get('cost3_med'), 3)} |")
             L.append("")
-    with open(os.path.join(root, "report.md"), "w", encoding="utf-8") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(L) + "\n")
 
 
-def write_timing_csv(root, exps, extras=False):
-    """timing.csv: dataset, method, strategy, seed, step, seconds, gpu_name, commit (chỉ thời gian train/inference)."""
+def optuna_section(out):
+    """Mục Optuna của summary.md: kết quả từng phương pháp, độ lệch seed, thời gian (không tính vào T_total)."""
+    L = []
+    for m in METHODS:
+        p = os.path.join(out, f"tune_result_{m}.json")
+        if not os.path.exists(p):
+            L.append(f"- {m}: chưa có kết quả Optuna")
+            continue
+        r = json.load(open(p))
+        if r.get("status") == "incomplete":
+            L.append(f"- {m}: Optuna chưa xong ({r.get('n_finished')} trial)")
+            continue
+        sd = f", độ lệch giữa 3 seed của bộ được chọn {r['value_std']:.4f} (trung bình {r['value_mean']:.4f}, "\
+             f"seed: {', '.join(f'{v:.4f}' for v in r['seed_values'])})" if "value_std" in r else ""
+        L.append(f"- {m}: **{r['status'].upper()}**; {r['n_trials']} trial hoàn thành hoặc prune (tối đa {C.V3_OPTUNA[m]['n']}), "
+                 f"tỉ lệ NaN {r['nan_frac']:.2f}; forget acc F_cal của O = {r['fa0']:.4f}, bộ chọn hạ {r['gain'] * 100:.1f} điểm"
+                 f"{sd}; thời gian Optuna {r['spent_optuna'] / 60:.1f} phút + chạy lại top-5 x 3 seed {r['rerun_seconds'] / 60:.1f} phút "
+                 f"(chi phí của thí nghiệm, không tính vào T_total/T_retrain)"
+                 + (f"; sát biên {r['boundary']['hits']}, đã mở biên một lần" if r.get("boundary", {}).get("done") else "")
+                 + (f"; LÝ DO THẤT BẠI: {'; '.join(r['failure_reasons'])}" if r.get("failure_reasons") else ""))
+        if "hp" in r:
+            L.append(f"  - siêu tham số: `{json.dumps(r['hp'])}`")
+    return L
+
+
+def write_summary(out, per_fs, p2_margin, flags, extras=False):
+    """summary.md toàn cục: cờ, Optuna, kết luận theo ô và theo forget set, tổng hợp qua forget set."""
+    S_ = ["# Summary v3: unlearn chọn lọc\n",
+          "Chỉ số liệu đã chạy. Đánh giá chính trên toàn bộ F_test (250 mẫu); θ hiệu chuẩn trên F_cal. "
+          "So sánh ở cùng utility: checkpoint đầu tiên mà TA giảm >= δ điểm.\n",
+          f"- Biên P2 = {p2_margin:.2f}; δ chính = {C.V3_PRIMARY_DELTA} điểm; P3 >= {C.V3_P3_MIN}; yêu cầu >= {C.V3_CELLS_REQUIRED}/6 ô "
+          f"mỗi forget set; trần chi phí T_total/T_retrain <= {C.V3_COST_MAX}.",
+          "- Mẫu F không thuộc tập unlearn không tham gia (không là forget, không là retain).\n",
+          "## Cờ (chỉ gắn cờ, không dừng)\n"]
+    S_ += [f"- {f}" for f in flags] if flags else ["- không có cờ"]
+    S_ += ["", "## Optuna (mục 3c, chỉ A, forget set 0)\n"] + optuna_section(out) + [""]
+    invalid_any = False
+    agg = {}
+    for fs, d in per_fs.items():
+        lines, n_pass, n_eval, n_inv = cell_table_lines(d["results"])
+        invalid_any |= n_inv > 0
+        done_all = len(d["results"]) == 6 and n_eval == 6
+        verdict = ("**Đạt tổng thể (a)**." if done_all and n_pass >= C.V3_CELLS_REQUIRED else
+                   "**Không đạt tổng thể.**" if done_all else "Chưa đủ 6 ô hợp lệ để kết luận tổng thể; không loại ô nào.")
+        S_ += [f"## Forget set {fs}: kết luận theo ô (δ chính)\n"] + lines + \
+              [f"\nSố ô đạt P1-P3: {n_pass}/6 (đánh giá được: {n_eval}/6, INVALID: {n_inv}). {verdict}\n"]
+        agg[fs] = (n_pass, n_eval, n_inv)
+        for (exp, method), cr in d["results"].items():
+            for r in [x for x in d["rows"] if x["exp"] == exp and x["method"] == method and x["delta"] == C.V3_PRIMARY_DELTA
+                      and x["n_reached"] > 0]:
+                agg.setdefault(("kl", exp, method, r["family"]), []).append(r["kl"])
+    if len(per_fs) > 1:
+        S_ += ["## Tổng hợp qua forget set\n", "| forget set | ô đạt P1-P3 | đánh giá được | INVALID |", "|---|---|---|---|"]
+        S_ += [f"| {fs} | {agg[fs][0]}/6 | {agg[fs][1]}/6 | {agg[fs][2]} |" for fs in per_fs]
+        S_ += ["", "KL(R||U) ở δ chính, trung bình ± độ lệch chuẩn qua forget set (số forget set có dữ liệu trong ngoặc):\n",
+               "| ô | họ chiến lược | KL(R||U) |", "|---|---|---|"]
+        for k, v in agg.items():
+            if isinstance(k, tuple):
+                S_.append(f"| {k[1]}/{k[2]} | {k[3]} | {np.mean(v):.4f} ± {np.std(v):.4f} ({len(v)}) |")
+        S_.append("")
+    S_.append("Cell đạt nếu tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3. P1: KL(R||U) thấp hơn RAND cùng cỡ và conf_O, "
+              "CI hiệu số (ghép cặp) không chứa 0. P2: KL_S <= KL_ALL + biên x (KL(R||O) - sàn nhiễu). "
+              "P3: (KL_RAND - KL_S) / (KL_RAND - KL_ORACLE) >= 0.5. Chi phí xét theo T_select một seed R_s (cách dùng thực tế); "
+              "cột ba seed nằm trong `report_fs*.md`. Ba kết cục: (a) đạt; (b) chọn lọc không hơn ALL ở cùng utility; (c) ORACLE không hơn RAND. "
+              "Tiêu chí không đổi sau khi thấy số.\n")
+    S_.append("**Hai cách đọc chi phí (không chọn cách đẹp hơn):** θ được hiệu chuẩn bằng R và R2 (cần retrain đầy đủ); chi phí đó KHÔNG nằm trong "
+              "T_total vì là chi phí của thí nghiệm. Vì vậy T_total/T_retrain là chi phí của một quy trình cần một quy tắc chọn θ không cần R "
+              "(ví dụ hạng cố định, chưa kiểm chứng). ORACLE cần R và s_main nên không có chi phí hợp lệ, chỉ làm mốc chất lượng. "
+              "Thời gian Optuna là chi phí của thí nghiệm và nằm riêng trong `timing.csv` (step = optuna).\n")
+    S_ += ["## Giới hạn (mục 9)\n",
+           "- Không phải xóa theo yêu cầu quyền riêng tư: mẫu không được chọn vẫn nằm trong dữ liệu đã train; \"không cần quên\" chỉ nghĩa là đầu ra "
+           "của O gần R trên mẫu đó. MIA và AUROC membership là bước an toàn tối thiểu, không phải chứng nhận.",
+           "- \"Cần quên\" định nghĩa bằng KL với ngưỡng 0.5 từ R và R2; θ hiệu chuẩn bằng chúng, ngoài thực tế không có.",
+           "- Siêu tham số tìm trên A bằng một seed và một mục tiêu (quên nhiều nhất trong ngân sách utility 2 điểm), dùng lại cho B; có thể không tối ưu cho B "
+           "hoặc cho mục tiêu khác. Mục tiêu không biết R nên có thể chọn bộ quên quá mức (forget acc thấp hơn R).",
+           "- Nhiều forget set không phải nhiều model O độc lập hoàn toàn: cùng recipe, khác tập F và seed; một model O mỗi (forget set, dataset); "
+           "siêu tham số chọn trên ALL nên có thể bất lợi cho chiến lược khác.",
+           "- s_rs và s_hybrid được phát hiện sau khi xem kết quả v2; v3 là lần kiểm chứng đầu tiên trên unlearn thật.",
+           "- Mốc so sánh là checkpoint đầu tiên đạt δ (lịch checkpoint dày nên sai lệch nhỏ), không ngoại suy.",
+           "- TA tính trên test trừ 500 mẫu MIA-test (không giao nhau)."]
+    with open(os.path.join(out, "summary.md"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(S_) + "\n")
+    return invalid_any
+
+
+def write_timing_csv(out, per_fs, extras=False):
+    """timing.csv: forget_set, dataset, method, strategy, seed, step, seconds, gpu_name, commit (chỉ thời gian train/inference)."""
     rows = []
-    for exp in exps:
-        tm = json.load(open(os.path.join(root, exp, "timing_ref.json")))
-        for rid, v in tm["train_runs"].items():
-            rows.append(dict(dataset=exp, method="train", strategy=rid, seed=v["seed"], step=v["epochs"],
-                             seconds=v["seconds"], gpu_name=v["gpu"], commit=v["commit"]))
-        for nm in ("infer_O", "infer_Rs"):
-            rows.append(dict(dataset=exp, method="infer", strategy=nm, seed=0, step=-1, seconds=tm[nm],
-                             gpu_name=tm["gpu"], commit=tm["commit"]))
-        for method in METHODS:
-            for sid in sum(strategy_ids(extras), []):
-                r = load_run(root, exp, method, sid)
-                if r is None:
-                    continue
-                seed = int(sid.rsplit("_k", 1)[1]) if "_k" in sid else 0
-                for st, sec in zip(r["steps"], r["train_seconds_cum"]):
-                    rows.append(dict(dataset=exp, method=method, strategy=sid, seed=seed, step=int(st), seconds=float(sec),
-                                     gpu_name=r["log"].get("gpu", ""), commit=r["log"]["commit"]))
-    pd.DataFrame(rows).to_csv(os.path.join(root, "timing.csv"), index=False)
+    for fs, d in per_fs.items():
+        root = d["root"]
+        for exp in d["exps"]:
+            tm = json.load(open(os.path.join(root, exp, "timing_ref.json")))
+            for rid, v in tm["train_runs"].items():
+                rows.append(dict(forget_set=fs, dataset=exp, method="train", strategy=rid, seed=v["seed"], step=v["epochs"],
+                                 seconds=v["seconds"], gpu_name=v["gpu"], commit=v["commit"]))
+            for nm in ("infer_O", "infer_Rs"):
+                rows.append(dict(forget_set=fs, dataset=exp, method="infer", strategy=nm, seed=0, step=-1, seconds=tm[nm],
+                                 gpu_name=tm["gpu"], commit=tm["commit"]))
+            for method in METHODS:
+                for sid in sum(strategy_ids(extras), []):
+                    r = load_run(root, exp, method, sid)
+                    if r is None:
+                        continue
+                    for st, sec in zip(r["steps"], r["train_seconds_cum"]):
+                        rows.append(dict(forget_set=fs, dataset=exp, method=method, strategy=sid, seed=seed_of(sid), step=int(st),
+                                         seconds=float(sec), gpu_name=r["log"].get("gpu", ""), commit=r["log"]["commit"]))
+    hp = json.load(open(os.path.join(out, "hparams.json"))) if os.path.exists(os.path.join(out, "hparams.json")) else {}
+    for m in METHODS:
+        p = os.path.join(out, f"tune_result_{m}.json")
+        if os.path.exists(p):
+            r = json.load(open(p))
+            if "spent_optuna" in r:
+                rows.append(dict(forget_set=0, dataset="A", method=m, strategy="optuna", seed=0, step="optuna",
+                                 seconds=r["spent_optuna"] + r.get("rerun_seconds", 0.0), gpu_name=hp.get("gpu", ""),
+                                 commit=hp.get("commit", "")))
+    pd.DataFrame(rows).to_csv(os.path.join(out, "timing.csv"), index=False)
 
 
-def run_evaluation_v3(root, datasets=("A", "B"), p2_margin=None, flags=None, extras=False, n_boot=None):
-    hp_path = os.path.join(root, "hparams.json")
+def fs_root(out, fs):
+    return os.path.join(out, f"fs{fs}")
+
+
+def run_evaluation_v3(out, datasets=("A", "B"), forget_sets=(0,), p2_margin=None, flags=None, extras=False, n_boot=None):
+    hp_path = os.path.join(out, "hparams.json")
     if p2_margin is None:
         p2_margin = json.load(open(hp_path)).get("p2_margin", C.V3_P2_MARGIN) if os.path.exists(hp_path) else C.V3_P2_MARGIN
-    exps, results, rows = {}, {}, []
-    for exp in datasets:
-        if os.path.exists(os.path.join(root, exp, "reference.npz")) and os.path.exists(os.path.join(root, exp, "selection.npz")):
-            exps[exp] = ExpData(root, exp)
-    for exp, ex in exps.items():
-        idx = boot_idx(ex.nT, n_boot or C.N_BOOT)
-        for method in METHODS:
+    per_fs, crit_all, flags = {}, [], list(flags or [])
+    for fs in forget_sets:
+        root = fs_root(out, fs)
+        exps, results, rows = {}, {}, []
+        for exp in datasets:
+            if os.path.exists(os.path.join(root, exp, "reference.npz")) and os.path.exists(os.path.join(root, exp, "selection.npz")):
+                exps[exp] = ExpData(root, exp)
+        for exp, ex in exps.items():
+            idx = boot_idx(ex.nT, n_boot or C.N_BOOT)
             sids = sum(strategy_ids(extras), [])
-            if not any(run_done(root, exp, method, s) for s in sids):
-                continue
             fams = []
             for s in sids:
                 if family_of(s) not in fams:
                     fams.append(family_of(s))
-            stats = {}
-            for dl in C.V3_DELTAS:
-                for fam in fams:
-                    st = family_stats(root, exp, method, fam, ex, dl, extras)
-                    rows.append(dict(exp=exp, method=method, **{k: v for k, v in st.items() if k != "kl_ps"}))
-                    if dl == C.V3_PRIMARY_DELTA:
-                        stats[fam] = st
-            results[(exp, method)] = cell_criteria(stats, ex, idx, p2_margin)
-    pd.DataFrame(rows).to_csv(os.path.join(root, "report_table.csv"), index=False)
-    crit = []
-    for (exp, method), cr in results.items():
-        for S, r in cr["per_S"].items():
-            crit.append(dict(exp=exp, method=method, S=S, evaluable=r["evaluable"], p1=r.get("p1"), p2=r.get("p2"),
-                             p3=r.get("p3"), passed=r["passed"], improve=r.get("improve"), cost1=r.get("cost1"),
-                             cost3=r.get("cost3"), cost_ok=r.get("cost_ok"), beneficial=r.get("beneficial"),
-                             diff_rand=r["d_rand"][0] if "d_rand" in r else None,
-                             diff_rand_hi=r["d_rand"][2] if "d_rand" in r else None,
-                             diff_conf=r["d_conf"][0] if "d_conf" in r else None,
-                             diff_conf_hi=r["d_conf"][2] if "d_conf" in r else None,
-                             diff_all=r["d_all"][0] if "d_all" in r else None))
-    pd.DataFrame(crit).to_csv(os.path.join(root, "criteria_v3.csv"), index=False)
-    flags = list(flags or [])
-    first = next(iter(results), None)
-    if first:
-        ok, msg = cell_gate(root, first[0], first[1], exps[first[0]])
-        if not ok:
-            flags.append(msg)
-    write_timing_csv(root, exps, extras)
-    make_figures(root, exps, os.path.join(root, "figures"), extras)
-    write_reports(root, exps, results, rows, p2_margin, flags, extras)
-    print(f"đã ghi report.md, summary.md, report_table.csv, criteria_v3.csv, timing.csv, figures/ ({len(results)} ô có dữ liệu)")
-    return results
+            for method in METHODS:
+                if not any(run_done(root, exp, method, s) for s in sids):
+                    continue
+                stats = {}
+                for dl in C.V3_DELTAS:
+                    for fam in fams:
+                        st = family_stats(root, exp, method, fam, ex, dl, extras)
+                        rows.append(dict(forget_set=fs, exp=exp, method=method, **{k: v for k, v in st.items() if k != "kl_ps"}))
+                        if dl == C.V3_PRIMARY_DELTA:
+                            stats[fam] = st
+                cr = cell_criteria(stats, ex, idx, p2_margin)
+                cr["invalid"] = invalid_runs(root, exp, method, extras)
+                if cr["invalid"][0] > 0:                                   # INVALID: không tính ô đạt
+                    cr["cell_pass"] = cr["cell_beneficial"] = False
+                    flags.append(f"[fs{fs}/{exp}/{method}] INVALID ({cr['invalid'][0]}/{cr['invalid'][1]} run NaN)")
+                results[(exp, method)] = cr
+        for (exp, method), cr in results.items():
+            for S, r in cr["per_S"].items():
+                crit_all.append(dict(forget_set=fs, exp=exp, method=method, S=S, evaluable=r["evaluable"], p1=r.get("p1"),
+                                     p2=r.get("p2"), p3=r.get("p3"), passed=r["passed"] and cr["invalid"][0] == 0,
+                                     improve=r.get("improve"), cost1=r.get("cost1"), cost3=r.get("cost3"),
+                                     cost_ok=r.get("cost_ok"), beneficial=r.get("beneficial"),
+                                     invalid=cr["invalid"][0] > 0,
+                                     diff_rand=r["d_rand"][0] if "d_rand" in r else None,
+                                     diff_rand_hi=r["d_rand"][2] if "d_rand" in r else None,
+                                     diff_conf=r["d_conf"][0] if "d_conf" in r else None,
+                                     diff_conf_hi=r["d_conf"][2] if "d_conf" in r else None,
+                                     diff_all=r["d_all"][0] if "d_all" in r else None))
+        first = next(iter(results), None)
+        if first:
+            ok, msg = cell_gate(root, first[0], first[1], exps[first[0]])
+            if not ok:
+                flags.append(f"[fs{fs}] " + msg)
+        per_fs[fs] = dict(root=root, exps=exps, results=results, rows=rows)
+        pd.DataFrame(rows).to_csv(os.path.join(out, f"report_table_fs{fs}.csv"), index=False)
+        make_figures(root, exps, os.path.join(out, f"figures_fs{fs}"), extras)
+        write_report_md(os.path.join(out, f"report_fs{fs}.md"), exps, results, rows, extras,
+                        title=f"Report v3 (forget set {fs}): bảng đầy đủ")
+    pd.DataFrame(crit_all).to_csv(os.path.join(out, "criteria_v3.csv"), index=False)
+    write_timing_csv(out, per_fs, extras)
+    invalid_any = write_summary(out, per_fs, p2_margin, flags, extras)
+    print(f"đã ghi summary.md, report_fs*.md, report_table_fs*.csv, criteria_v3.csv, timing.csv, figures_fs*/ "
+          f"({sum(len(d['results']) for d in per_fs.values())} ô có dữ liệu)")
+    return dict(per_fs=per_fs, invalid=invalid_any)

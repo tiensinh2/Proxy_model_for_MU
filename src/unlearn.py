@@ -1,8 +1,10 @@
-"""v3: NegGrad, SCRUB, SalUn và đánh giá checkpoint (mục 3-4). Cần torch.
+"""v3: NegGrad, SCRUB, SalUn và đánh giá checkpoint (mục 3, 3b, 4). Cần torch.
 
-Quy ước chung: bắt đầu từ trọng số O; forget = tập U (một phần của F); retain = D \\ F; mẫu F không thuộc U
-không tham gia. BatchNorm giữ thống kê chạy (eval) khi unlearn để batch forget nhỏ không làm lệch thống kê;
-tham số affine của BN vẫn được cập nhật. AMP fp16 + GradScaler; loss tính ở fp32.
+Quy ước chung: bắt đầu từ trọng số O; forget = tập U (một phần của F); retain = D \\ F; mẫu F không thuộc U không tham gia.
+BatchNorm giữ thống kê chạy (eval) khi unlearn; tham số affine của BN vẫn được cập nhật.
+Sửa lỗi NaN (mục 3b): kiểm tra isfinite(loss) mỗi bước (dừng, giữ checkpoint hữu hạn gần nhất, stop_reason = nan); gradient
+clipping theo norm (NegGrad, SCRUB); KHÔNG dùng AMP fp16 cho các bước tối đa hóa loss (NegGrad, bước max của SCRUB);
+SCRUB tính KL bằng log_softmax (không có log(0)); lịch checkpoint dày (ckpt_schedule).
 """
 import time
 
@@ -28,6 +30,23 @@ def freeze_bn_stats(model):
             mod.eval()
 
 
+def ckpt_schedule(total, max_ckpt=None):
+    """Mỗi 1 bước trong 10 bước đầu, mỗi 5 bước tới bước 100, sau đó mỗi 25 bước; tối đa max_ckpt (60) checkpoint,
+    không vượt `total` bước. Không gồm bước 0 (điểm xuất phát U = O)."""
+    max_ckpt = max_ckpt or C.V3_MAX_CKPT
+    steps, s = [], 1
+    while len(steps) < max_ckpt and s <= total:
+        steps.append(s)
+        s += 1 if s < 10 else (5 if s < 100 else 25)
+    return steps
+
+
+def total_steps_of(method, hp):
+    """NegGrad và SalUn: max_steps. SCRUB: pha tối đa hóa dài max_iters bước rồi pha chỉ tối thiểu hóa dài thêm
+    max_iters bước (tổng 2 x max_iters; quyết định của người cài vì không gian tìm kiếm chỉ có max_iters)."""
+    return 2 * int(hp["max_iters"]) if method == "scrub" else int(hp["max_steps"])
+
+
 class Cycler:
     """Lấy lần lượt các batch chỉ số, xáo lại sau mỗi vòng."""
 
@@ -45,8 +64,10 @@ class Cycler:
 
 
 def distill_kl(s_logits, t_logits, T):
-    return F.kl_div(F.log_softmax(s_logits.float() / T, 1), F.softmax(t_logits.float() / T, 1),
-                    reduction="batchmean") * T * T
+    """KL(softmax(t/T) || softmax(s/T)) * T^2 bằng log_softmax cho cả hai phía (không có log(0))."""
+    lt = F.log_softmax(t_logits.float() / T, 1)
+    ls = F.log_softmax(s_logits.float() / T, 1)
+    return (lt.exp() * (lt - ls)).sum(1).mean() * T * T
 
 
 # ============================================================================
@@ -54,8 +75,8 @@ def distill_kl(s_logits, t_logits, T):
 # ============================================================================
 @torch.no_grad()
 def eval_model(model, ctx):
-    """TA (test acc trên tập test trừ 500 mẫu MIA-test), RA (retain_eval), logits F (fp32) và logits của
-    500 mẫu MIA-test và 500 mẫu MIA-retain (fp32). TA và RA tính tại chỗ (fp16 trên GPU), chỉ lưu số."""
+    """TA (test acc trên tập test trừ 500 mẫu MIA-test), RA (retain_eval), logits F (fp32) và logits của 500 mẫu
+    MIA-test và 500 mẫu MIA-retain (fp32). TA và RA tính tại chỗ (fp16 trên GPU), chỉ lưu số."""
     d = ctx.data
     model.eval()
     use_amp = ctx.device.type == "cuda"
@@ -71,7 +92,8 @@ def eval_model(model, ctx):
     ta = acc(d.Xte[ctx.ta_idx_t], d.yte[ctx.ta_idx_t])
     ids = ctx.retain_eval_ids_t
     ra = acc(d.X[ids], d.train_label[ids])
-    return dict(test_acc=ta, retain_acc=ra, logits_F=predict(model, d, d.X[d.F_ids]),
+    lf = predict(model, d, d.X[d.F_ids])
+    return dict(test_acc=ta, retain_acc=ra, logits_F=lf, finite=bool(np.isfinite(lf).all()),
                 logits_mia_test=predict(model, d, d.Xte[ctx.mia_test_idx_t]),
                 logits_mia_retain=predict(model, d, d.X[ctx.mia_retain_idx_t]))
 
@@ -80,8 +102,7 @@ def eval_model(model, ctx):
 # SalUn: mặt nạ saliency
 # ============================================================================
 def salun_mask(model, ctx, f_ids, f_lab, ratio):
-    """Giữ top `ratio` trọng số theo |gradient| của loss quên (CE trên U) tại O, ngưỡng toàn cục.
-    Trả (list mask bool theo thứ tự tham số, tỉ lệ thực tế)."""
+    """Giữ top `ratio` trọng số theo |gradient| của loss quên (CE trên U) tại O, ngưỡng toàn cục (fp32)."""
     d = ctx.data
     freeze_bn_stats(model)
     model.zero_grad(set_to_none=True)
@@ -103,13 +124,17 @@ def salun_mask(model, ctx, f_ids, f_lab, ratio):
 # ============================================================================
 # Vòng unlearn
 # ============================================================================
-def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None):
-    """Chạy một lần unlearn. Trả dict: steps, test_acc (TA), retain_acc (RA), logits_F (C,500,100), logits_mia_test và
-    logits_mia_retain (C,500,100), loss, train_seconds_cum (thời gian train tích lũy tới từng checkpoint, loại eval và
-    lưu file), stop_reason, seconds, extra. Checkpoint 0 là điểm xuất phát (U = O)."""
+def run_unlearn(method, hp, ctx, forget_mask, seed, total_steps=None, eval_fn=None, on_ckpt=None):
+    """Chạy một lần unlearn. `eval_fn(model)` mặc định là eval_model; `on_ckpt(step, ev, cks)` (dùng cho Optuna) trả về
+    chuỗi lý do để dừng sớm hoặc None. Trả dict: steps, loss, train_seconds_cum (thời gian train tích lũy tới từng
+    checkpoint, loại eval và lưu file), stop_reason, seconds, extra, evals (danh sách kết quả eval, phần tử 0 là U = O);
+    nếu eval là eval_model thì thêm các mảng test_acc, retain_acc, logits_F, logits_mia_test, logits_mia_retain.
+    stop_reason: max_steps | retain_drop | nan | <lý do của on_ckpt>. Khi NaN: dừng và GIỮ checkpoint hữu hạn gần nhất."""
     d, dev = ctx.data, ctx.device
-    steps = steps or C.V3_CKPT_EVERY * C.V3_MAX_CKPT
-    every = every or C.V3_CKPT_EVERY
+    total = int(total_steps or total_steps_of(method, hp))
+    sched = ckpt_schedule(total)
+    sched_set = set(sched)
+    eval_fn = eval_fn or eval_model
     pos = torch.as_tensor(np.where(forget_mask)[0], device=dev)
     f_ids = d.F_ids[pos]
     f_lab = d.train_label[f_ids]
@@ -132,58 +157,73 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None):
         masks, kept = salun_mask(model, ctx, f_ids, f_lab, hp["ratio"])
         extra["mask_kept_fraction"] = kept
         p0 = [p.detach().clone() for p in model.parameters()]
-    opt = torch.optim.SGD(model.parameters(), lr=hp["lr"], momentum=hp["momentum"],
-                          weight_decay=hp["weight_decay"])
+    opt = torch.optim.SGD(model.parameters(), lr=hp["lr"], momentum=hp["momentum"], weight_decay=hp["weight_decay"])
     use_amp = dev.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     fc = Cycler(len(f_ids), hp["forget_bs"], gen, dev)
     rc = Cycler(len(ctx.retain_ids_t), hp.get("retain_bs", 128), gen, dev)
+    clip = hp.get("clip_norm")
 
-    def fwd(x):
-        with torch.autocast(device_type=dev.type, dtype=torch.float16, enabled=use_amp):
+    def fwd(x, amp):
+        with torch.autocast(device_type=dev.type, dtype=torch.float16, enabled=amp and use_amp):
             return model(x)
 
-    def opt_step(loss, mask_grads=False):
+    def opt_step(loss, amp, mask_grads=False):
         opt.zero_grad(set_to_none=True)
-        scaler.scale(loss).backward()
-        if mask_grads:
+        amp = amp and use_amp
+        if amp:
+            scaler.scale(loss).backward()
             scaler.unscale_(opt)
+        else:
+            loss.backward()
+        if mask_grads:
             for p, m in zip(model.parameters(), masks):
                 if p.grad is not None:
                     p.grad.mul_(m)
-        scaler.step(opt)
-        scaler.update()
+        if clip:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+        if amp:
+            scaler.step(opt)
+            scaler.update()
+        else:
+            opt.step()
         if mask_grads:                                   # chỉ trọng số trong mặt nạ được đổi
             with torch.no_grad():
                 for p, m, q in zip(model.parameters(), masks, p0):
                     p.copy_(torch.where(m, p, q))
 
     def one_step(t):
+        """Trả loss (float) của bước; NaN/inf nếu loss không hữu hạn (khi đó KHÔNG cập nhật)."""
         freeze_bn_stats(model)
-        if method == "neggrad":
+        if method == "neggrad":                          # tối đa hóa loss: fp32, không AMP
             b = fc.next()
-            out = fwd(d.train_input(f_ids[b], gen))
-            loss = -F.cross_entropy(out.float(), f_lab[b])
-            opt_step(loss)
+            loss = -F.cross_entropy(fwd(d.train_input(f_ids[b], gen), False).float(), f_lab[b])
+            if not torch.isfinite(loss):
+                return float("nan")
+            opt_step(loss, False)
             return loss.item()
         if method == "scrub":
             tot = 0.0
-            if t < hp["max_iters"]:                       # bước tối đa hóa KL với teacher trên U
+            if t < hp["max_iters"]:                       # bước tối đa hóa KL với teacher trên U: fp32
                 b = fc.next()
                 x = d.train_input(f_ids[b], gen)
                 with torch.no_grad():
                     tl = teacher(x)
-                loss = -distill_kl(fwd(x), tl, hp["T"])
-                opt_step(loss)
+                loss = -distill_kl(fwd(x, False), tl, hp["T"])
+                if not torch.isfinite(loss):
+                    return float("nan")
+                opt_step(loss, False)
                 tot += loss.item()
-            b = rc.next()                                 # bước tối thiểu hóa KL + CE trên retain
+            b = rc.next()                                 # bước tối thiểu hóa gamma*CE + alpha*KL trên retain (AMP được)
             ids = ctx.retain_ids_t[b]
             x, y = d.train_input(ids, gen), d.train_label[ids]
             with torch.no_grad():
                 tl = teacher(x)
-            out = fwd(x)
+            out = fwd(x, True)
             loss = hp["gamma"] * F.cross_entropy(out.float(), y) + hp["alpha"] * distill_kl(out, tl, hp["T"])
-            opt_step(loss)
+            if not torch.isfinite(loss):
+                return float("nan")
+            opt_step(loss, True)
             return tot + loss.item()
         if method == "salun":
             b = fc.next()
@@ -193,27 +233,33 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None):
             rids = ctx.retain_ids_t[rb]
             x = torch.cat([d.train_input(f_ids[b], gen), d.train_input(rids, gen)])
             y = torch.cat([yrand, d.train_label[rids]])
-            loss = F.cross_entropy(fwd(x).float(), y)
-            opt_step(loss, mask_grads=True)
+            loss = F.cross_entropy(fwd(x, True).float(), y)
+            if not torch.isfinite(loss):
+                return float("nan")
+            opt_step(loss, True, mask_grads=True)
             return loss.item()
         raise ValueError(method)
 
     sync()
     t_train += time.perf_counter() - t_mark              # thời gian chuẩn bị (SalUn: tính mặt nạ)
-    cks = [eval_model(model, ctx)]
+    cks = [eval_fn(model)]
     ck_steps, ck_loss, ck_time = [0], [float("nan")], [t_train]
     sync()
     t_mark = time.perf_counter()
     stop, recent = "max_steps", []
-    for t in range(steps):
+    last = sched[-1] if sched else 0
+    for t in range(last):
         l = one_step(t)
+        if not np.isfinite(l):
+            stop = "nan"
+            break
         recent.append(l)
         step = t + 1
-        if step % every == 0 or step == steps:
+        if step in sched_set:
             sync()
             t_train += time.perf_counter() - t_mark
-            ev = eval_model(model, ctx)
-            if not (np.isfinite(ev["logits_F"]).all() and np.isfinite(recent[-1])):
+            ev = eval_fn(model)
+            if not ev.get("finite", True):
                 stop = "nan"
                 break
             cks.append(ev)
@@ -221,13 +267,17 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None):
             ck_loss.append(float(np.mean(recent)))
             ck_time.append(t_train)
             recent = []
-            if method == "neggrad" and cks[-1]["retain_acc"] < cks[0]["retain_acc"] - C.V3_NEGGRAD_RETAIN_DROP:
-                stop = "retain_drop"
+            if method == "neggrad" and ev["retain_acc"] < cks[0]["retain_acc"] - C.V3_NEGGRAD_RETAIN_DROP:
+                stop = "retain_drop"                      # kiểm tra tại MỌI checkpoint
                 break
-            if len(cks) - 1 >= C.V3_MAX_CKPT:
-                break
+            if on_ckpt is not None:
+                r = on_ckpt(step, ev, cks)
+                if r:
+                    stop = r
+                    break
             sync()
             t_mark = time.perf_counter()
+    sync()
     secs = t_train
     if masks is not None:                                # kiểm tra: không có trọng số ngoài mặt nạ bị đổi
         extra["unmasked_params_changed"] = int(sum(int(((p != q) & ~m).sum()) for p, m, q in
@@ -235,10 +285,11 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, steps=None, every=None):
     del model, teacher, opt
     if dev.type == "cuda":
         torch.cuda.empty_cache()
-    return dict(steps=np.array(ck_steps), test_acc=np.array([c["test_acc"] for c in cks]),
-                retain_acc=np.array([c["retain_acc"] for c in cks]),
-                logits_F=np.stack([c["logits_F"] for c in cks]).astype(np.float32),
-                logits_mia_test=np.stack([c["logits_mia_test"] for c in cks]).astype(np.float32),
-                logits_mia_retain=np.stack([c["logits_mia_retain"] for c in cks]).astype(np.float32),
-                loss=np.array(ck_loss), train_seconds_cum=np.array(ck_time), stop_reason=stop,
-                seconds=secs, extra=extra)
+    out = dict(steps=np.array(ck_steps), loss=np.array(ck_loss), train_seconds_cum=np.array(ck_time),
+               stop_reason=stop, seconds=secs, extra=extra, evals=cks)
+    if "logits_F" in cks[0] and "logits_mia_test" in cks[0]:
+        out.update(test_acc=np.array([c["test_acc"] for c in cks]), retain_acc=np.array([c["retain_acc"] for c in cks]),
+                   logits_F=np.stack([c["logits_F"] for c in cks]).astype(np.float32),
+                   logits_mia_test=np.stack([c["logits_mia_test"] for c in cks]).astype(np.float32),
+                   logits_mia_retain=np.stack([c["logits_mia_retain"] for c in cks]).astype(np.float32))
+    return out

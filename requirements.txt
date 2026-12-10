@@ -1,2 +1,3 @@
 # Kaggle đã có sẵn: torch, torchvision, numpy, pandas, scipy, matplotlib.
-# Code chỉ dùng các gói trên nên không cần cài thêm gói nào (không cài lại torch).
+# v3 cần optuna (tự cài nếu thiếu); các gói còn lại đã có sẵn nên không cài lại torch.
+optuna

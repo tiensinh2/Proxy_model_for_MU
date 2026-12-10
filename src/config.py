@@ -104,8 +104,7 @@ V3_RS_VARIANT = "rand_f0.2"             # R_s của v2 dùng để chọn: rand,
 V3_SEEDS = (0, 1, 2)
 V3_TOPM = (100, 200)                    # phụ: chọn theo hạng cố định top-m (chỉ khi --extras)
 V3_RETAIN_EVAL_N = 1000 if DEV else 10000   # DEV: nhỏ để kiểm tra nhanh
-V3_CKPT_EVERY = 50                      # lưu checkpoint mỗi 50 bước (mọi phương pháp)
-V3_MAX_CKPT = 30                        # tối đa 30 checkpoint (chưa kể điểm xuất phát U = O)
+V3_MAX_CKPT = 60                        # tối đa 60 checkpoint (chưa kể điểm xuất phát U = O); lịch: ckpt_schedule()
 V3_DELTAS = (0.5, 1.0, 2.0)             # độ giảm test acc (điểm phần trăm); 1.0 là chính
 V3_PRIMARY_DELTA = 1.0
 V3_P2_MARGIN = 0.10                     # đề xuất trong spec; PHẢI được chốt trước khi chạy (--freeze --p2-margin)
@@ -118,14 +117,29 @@ V3_COST_MAX = 0.30                      # trần chi phí: T_total / T_retrain
 V3_FLAG_MIN_TEST_ACC = dict(A=0.60, B=0.40)   # cờ "test acc thấp bất thường" (ngưỡng của code, chỉ gắn cờ, không dừng)
 V3_FLAG_ACC_DIFF = 2.0                  # cờ: test acc của R và R2 lệch nhau quá ngần này (điểm phần trăm)
 V3_TIME_MARGIN = 1.15                   # --time-budget-hours: dừng trước khi bắt đầu run nếu ước tính vượt ngân sách
-# Siêu tham số CỐ ĐỊNH (không pilot thủ công), ghi vào hparams.json và dùng chung mọi chiến lược và cả hai dataset.
-# Không chỉnh theo KL tới R. Lưới trong literature đã đối chiếu: SCRUB lr {5e-4,1e-3,5e-3,1e-2}, ResNet msteps = 2;
-# SalUn lr {5e-3,1e-2,1e-1} và ngưỡng mask {0.1..1.0}. Mặc định chính xác của repo REGUN/SalUn/SCRUB CHƯA kiểm tra được.
+# Siêu tham số thật do Optuna chọn (mục 3c, tune_v3.py) và ghi vào hparams.json. V3_HPARAMS CHỈ là giá trị khởi điểm
+# an toàn dùng cho preflight (1 bước) và test, KHÔNG dùng cho kết quả.
 V3_HPARAMS = dict(
-    neggrad=dict(lr=5e-4, momentum=0.9, weight_decay=0.0, forget_bs=64),
-    scrub=dict(lr=5e-4, momentum=0.9, weight_decay=5e-4, T=4.0, alpha=0.5, gamma=0.99,
-               max_iters=300, forget_bs=64, retain_bs=128),
-    salun=dict(lr=1e-2, momentum=0.9, weight_decay=5e-4, ratio=0.5, forget_bs=64, retain_bs=128),
+    neggrad=dict(lr=1e-5, momentum=0.0, weight_decay=0.0, clip_norm=1.0, forget_bs=64, max_steps=100),
+    scrub=dict(lr=1e-4, momentum=0.9, weight_decay=5e-4, T=4.0, alpha=0.5, gamma=0.99, clip_norm=1.0,
+               max_iters=100, forget_bs=64, retain_bs=128),
+    salun=dict(lr=1e-3, momentum=0.9, weight_decay=5e-4, ratio=0.5, forget_bs=64, retain_bs=128, max_steps=100),
 )
+
+# ---- Optuna (mục 3c)
+V3_TUNE_RETAIN_N = 5000                 # tune_retain_idx.npy: không giao retain_eval.npy
+V3_TUNE_EVAL_N = 2000                   # trong Optuna chỉ đánh giá retain trên 2,000 mẫu cố định của tập trên
+V3_TUNE_RDROP_BUDGET = 2.0              # ngân sách utility (điểm): chỉ tính checkpoint có rdrop <= 2 (đề xuất của spec; bạn chốt)
+V3_TUNE_PRUNE_RDROP = 10.0              # prune khi rdrop > 10 điểm
+V3_TUNE_TOP_K = 5                       # top-5 trial chạy lại 3 seed
+V3_TUNE_SEEDS = (0, 1, 2)
+V3_TUNE_MIN_GAIN = 0.05                 # bộ tốt nhất phải hạ forget acc F_cal thấp hơn O ít nhất 5 điểm
+V3_TUNE_NAN_MAX_FRAC = 0.5              # tỉ lệ trial NaN > 50% thì báo "không tuning được"
+V3_TUNE_STARTUP = 20                    # TPESampler n_startup_trials
+V3_TUNE_BOUNDARY = 0.05                 # tham số liên tục nằm trong 5% khoảng log gần biên thì coi là "sát biên"
+V3_OPTUNA = dict(neggrad=dict(n=300, minutes=30), scrub=dict(n=200, minutes=60), salun=dict(n=150, minutes=90))
+V3_BUDGET_MIN_REMAINING_MIN = 30        # còn dưới 30 phút ngân sách thì không bắt đầu bước mới
+V3_FORGET_SETS = (0, 1, 2)              # split_seed của forget set; lịch ở mục 8
+V3_SEED_OFFSET = 100                    # seed train của forget set f = seed gốc + 100 * f
 
 V3_HP_DEFAULTS = V3_HPARAMS             # tên cũ, giữ để tương thích

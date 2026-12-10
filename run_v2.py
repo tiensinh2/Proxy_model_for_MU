@@ -119,10 +119,11 @@ class Env:
         noisy = self.noisy_labels() if exp == "B" else None
         if os.path.exists(path):
             split = load_split(path)                       # không tạo lại split
+            assert int(split.split_seed) == getattr(self, "split_seed", C.SPLIT_SEED), "split_seed của split.npz khác yêu cầu"
             assert (split.y_clean == y_tr).all(), "split không khớp nhãn CIFAR-100 hiện tại"
             assert (split.train_label == (noisy if exp == "B" else y_tr)).all(), "nhãn train của split không khớp"
         else:
-            save_split(path, make_split_v2(exp, y_tr, noisy))
+            save_split(path, make_split_v2(exp, y_tr, noisy, seed=getattr(self, "split_seed", C.SPLIT_SEED)))
             split = load_split(path)
             print(f"đã tạo {path}")
         self.cur = None
@@ -177,10 +178,10 @@ def execute_run(spec, env, ctx):
     ids, labels = train_ids_for_v2(spec, ctx.split, ctx.nn_order)
     ep = eff_epochs(spec, env)
     banner(f"[{ctx.exp}] run {spec.run_id}: n_train={len(ids)}, epochs={ep}, bs={spec.batch_size}, "
-           f"max_lr={spec.max_lr}, seed={C.MAIN_RUNS[spec.run_id][1] if spec.kind == 'main' else spec.seed}")
+           f"max_lr={spec.max_lr}, seed={(C.MAIN_RUNS[spec.run_id][1] if spec.kind == 'main' else spec.seed) + getattr(env, 'seed_offset', 0)}")
     d = run_dir(ctx.dir, spec.run_id)
     os.makedirs(d, exist_ok=True)
-    seed = C.MAIN_RUNS[spec.run_id][1] if spec.kind == "main" else spec.seed
+    seed = (C.MAIN_RUNS[spec.run_id][1] if spec.kind == "main" else spec.seed) + getattr(env, "seed_offset", 0)
     try:
         model, log, lF, lT = train(ctx.data, ids, labels, seed, spec.batch_size, ep, spec.max_lr,
                                    env.device, tag=f"{ctx.exp}:{spec.run_id}")
