@@ -5,7 +5,7 @@
 Thứ tự (mục 8, mỗi bước độc lập có DONE, dừng sạch khi còn dưới 30 phút ngân sách):
   0. tests không cần GPU, preflight 1 bước mỗi phương pháp
   1. A (forget set 0): split, train O -> Optuna cho NegGrad, SCRUB, SalUn -> hparams.json (đóng băng, kèm T* của từng phương pháp)
-  2. forget set 0: mọi dataset: R, R2, R_s, điểm, chọn tập, tham chiếu, 126 run unlearn (3 phương pháp x 21 run x 2 dataset;
+  2. forget set 0: mọi dataset: R, R2, R_s, điểm, chọn tập, tham chiếu, 72 run unlearn (3 phương pháp x 12 run x 2 dataset; ORACLE và RAND đang tắt bằng ### trong select_v3.strategy_ids, bật lại thì 126 run;
      mọi chiến lược chạy 3 seed). Mọi chiến lược trong cùng (dataset, phương pháp) chạy đúng cùng số bước T_max = 1.5 T*, đánh giá ở các
      mốc {0.25, 0.5, 0.75, 1.0, 1.5} x T* (mục 5); không có điều kiện dừng nào theo TA hay retain, chỉ dừng khi loss NaN
   3. (chỉ khi --extras hoặc --same-epoch) biến thể phụ: top-m, ALL cùng số epoch
@@ -461,7 +461,7 @@ def print_estimate(env, method):
 
 
 def unlearn_phase(env, ctx, hp_all, rbase, commit, phase, first_cell):
-    """phase 12: pha 1 + pha 2 (cổng ORACLE >= RAND ở ô đầu tiên: chỉ gắn cờ); phase 3: biến thể phụ (top-m, ALL cùng số epoch)."""
+    """phase 12: pha 1 + pha 2 (cổng ORACLE >= RAND ở ô đầu tiên: chỉ gắn cờ; bỏ qua khi ORACLE và RAND đang tắt); phase 3: biến thể phụ (top-m, ALL cùng số epoch)."""
     from src.evaluate_v3 import cell_gate
     from src.select_v3 import load_selection
     masks = load_selection(ctx.dir)
@@ -679,7 +679,7 @@ def main_pipeline(argv=None):
                                                        "cạnh run_v3.py nếu có, khi đó không chạy Optuna")
     ap.add_argument("--extras", action="store_true", help="thêm chiến lược phụ top-m (không thuộc các run chính)")
     ap.add_argument("--same-epoch", action="store_true",
-                    help="thêm biến thể phụ ALL cùng số epoch trên forget set (mục 5; không thuộc 126 run chính)")
+                    help="thêm biến thể phụ ALL cùng số epoch trên forget set (mục 5; không thuộc các run chính)")
     ap.add_argument("--gpu-quota-hours", type=float, default=C.DEFAULT_GPU_QUOTA_HOURS)
     ap.add_argument("--dev-epochs", type=int, default=0, help="CHỈ MU_DEV: số epoch train")
     ap.add_argument("--dev-steps", type=int, default=0, help="CHỈ MU_DEV: số bước unlearn tối đa")
@@ -719,7 +719,7 @@ def main_pipeline(argv=None):
             install_frozen_file(frozen_src, out)
         hp_all, env.t_star = optuna_step(env, reuse, commit)
         print("T* (chốt trong hparams.json trước mọi chiến lược chọn):", json.dumps(env.t_star), flush=True)
-        phases = (12, 3) if extras else (12,)                   # mục 8: bước 2 (126 run); pha 3 chỉ cho biến thể phụ (--extras, --same-epoch)
+        phases = (12, 3) if extras else (12,)                   # mục 8: bước 2 (72 run, 126 nếu bật lại ORACLE và RAND); pha 3 chỉ cho biến thể phụ (--extras, --same-epoch)
         for phase in phases:
             for ds in datasets:
                 if (forget_sets[0], ds) in skip:

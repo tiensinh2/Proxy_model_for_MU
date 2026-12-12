@@ -375,7 +375,11 @@ def paired_diffs(a, b, ex, boot):
 
 
 def cell_gate(root, exp, method, ex=None, extras=False, an=None):
-    """ORACLE không được kém RAND (KL(R||U) ở mốc chính 1.0 T*). -> (ok, thông điệp). Chỉ gắn cờ, không dừng."""
+    """ORACLE không được kém RAND (KL(R||U) ở mốc chính 1.0 T*). -> (ok, thông điệp). Chỉ gắn cờ, không dừng.
+    Nếu ORACLE hoặc RAND không nằm trong lịch chiến lược (đang tắt bằng ### trong select_v3.strategy_ids) thì bỏ qua cổng, không gắn cờ."""
+    configured = {family_of(s) for s in all_sids(extras)}
+    if not {"ORACLE", "RAND_s_rs", "RAND_s_hybrid"} <= configured:
+        return True, f"[{exp}/{method}] cổng ORACLE >= RAND bỏ qua: ORACLE hoặc RAND không được chạy"
     ex = ex or ExpData(root, exp)
     fams = ("ORACLE", "RAND_s_rs", "RAND_s_hybrid")
     an = an if an is not None else analyze_cell(root, exp, method, ex, extras, fams)
@@ -394,45 +398,61 @@ def cell_gate(root, exp, method, ex=None, extras=False, an=None):
 # ============================================================================
 def cell_criteria(stats, ex, boot):
     """P1 (chính): S hơn ALL; P2: S hơn RAND cùng cỡ; P3: chi phí T_total/T_retrain <= 0.30; P4 (báo cáo): S hơn conf_O.
-    'Hơn' = KL(R||U) VÀ Avg Gap đều thấp hơn, cả hai hiệu số ghép cặp (theo seed và theo mẫu F_test) có cận trên của CI < 0."""
+    'Hơn' = KL(R||U) VÀ Avg Gap đều thấp hơn, cả hai hiệu số ghép cặp (theo seed và theo mẫu F_test) có cận trên của CI < 0.
+    RAND và ORACLE là tùy chọn (có thể đang tắt): nếu thiếu thì P2 = None (không đánh giá, không bắt buộc), không có cận trên ORACLE;
+    ô đạt khi P1 và P3 đúng và P2 không sai."""
     out = dict(kl0=float(ex.kl0.mean()), floor=float(ex.floor.mean()), per_S={}, notes=[])
     gap = out["kl0"] - out["floor"]
     out["gap"] = gap
     if gap <= 0:
         out["notes"].append("KL(R||O) không lớn hơn sàn nhiễu: không có khoảng cách để cải thiện")
-    miss = [f for f in ("ALL", "ORACLE", "conf_O") if "kl_ps" not in stats.get(f, {})]
+
+    def have(f):
+        return "kl_ps" in stats.get(f, {})
+    miss = [f for f in ("ALL", "conf_O") if not have(f)]
+    orc = stats.get("ORACLE") if have("ORACLE") else None
     for S in ("s_rs", "s_hybrid"):
         r = dict(S=S)
-        miss_S = miss + [f for f in (S, f"RAND_{S}") if "kl_ps" not in stats.get(f, {})]
+        miss_S = miss + [f for f in (S,) if not have(f)]
         if miss_S:
             r.update(evaluable=False, passed=False, why=f"chưa có run tới mốc {MAIN_KEY} T* hoặc thiếu run: {sorted(set(miss_S))}")
             out["per_S"][S] = r
             continue
-        s, rd, co, al, orc = (stats[k] for k in (S, f"RAND_{S}", "conf_O", "ALL", "ORACLE"))
-        pr, pc, pa = (paired_diffs(s, o, ex, boot) for o in (rd, co, al))
-        po = paired_diffs(orc, rd, ex, boot)
-        if None in (pr, pc, pa, po):
+        s, co, al = stats[S], stats["conf_O"], stats["ALL"]
+        rd = stats.get(f"RAND_{S}") if have(f"RAND_{S}") else None
+        pc, pa = paired_diffs(s, co, ex, boot), paired_diffs(s, al, ex, boot)
+        pr = paired_diffs(s, rd, ex, boot) if rd is not None else None
+        po = paired_diffs(orc, rd, ex, boot) if (orc is not None and rd is not None) else None
+        if None in (pc, pa) or (rd is not None and pr is None):
             r.update(evaluable=False, passed=False, why="không có seed chung giữa S và chiến lược so sánh")
             out["per_S"][S] = r
             continue
-        r["d_rand"], r["g_rand"] = pr
         r["d_conf"], r["g_conf"] = pc
         r["d_all"], r["g_all"] = pa
-        r["d_oracle_rand"] = po[0]
-        r["n_seeds"] = min(len(_common(s, o)) for o in (rd, co, al))
+        others = [o for o in (co, al, rd) if o is not None]
+        r["n_seeds"] = min(len(_common(s, o)) for o in others)
         r["p1"] = bool(r["d_all"][2] < 0 and r["g_all"][2] < 0)
-        r["p2"] = bool(r["d_rand"][2] < 0 and r["g_rand"][2] < 0)
         r["p4_better_than_conf"] = bool(r["d_conf"][2] < 0 and r["g_conf"][2] < 0)
+        if pr is not None:
+            r["d_rand"], r["g_rand"] = pr
+            r["p2"] = bool(r["d_rand"][2] < 0 and r["g_rand"][2] < 0)
+        else:
+            r["p2"] = None                                         # RAND không chạy: không đánh giá
         r["cost1"] = s.get("cost1_med", float("nan"))
         r["cost3"] = s.get("cost3_med", float("nan"))
         r["cost_ok"] = bool(r["cost1"] <= C.V3_COST_MAX) if not np.isnan(r["cost1"]) else False
         r["p3"] = bool(r["cost_ok"])
-        den = rd["kl"] - orc["kl"]
-        r["improve"] = float((rd["kl"] - s["kl"]) / den) if den > 0 else float("nan")
+        r["improve"] = float("nan")
+        r["d_oracle_rand"] = None
+        r["oracle_better_than_rand"] = None
+        if po is not None:
+            r["d_oracle_rand"] = po[0]
+            r["oracle_better_than_rand"] = bool(po[0][2] < 0)
+            den = rd["kl"] - orc["kl"]
+            r["improve"] = float((rd["kl"] - s["kl"]) / den) if den > 0 else float("nan")
         r["evaluable"] = True
-        r["passed"] = r["p1"] and r["p2"] and r["p3"]
+        r["passed"] = bool(r["p1"] and r["p3"] and r["p2"] is not False)
         r["better_than_all"] = r["p1"]
-        r["oracle_better_than_rand"] = bool(r["d_oracle_rand"][2] < 0)
         r["beneficial"] = r["passed"]
         if "tunl_med" in s and "tunl_med" in al:                    # T_select + T_unlearn(U) < T_unlearn(ALL)?
             r["cheaper_than_all"] = bool(s["tsel1_med"] + s["tunl_med"] < al["tunl_med"])
@@ -441,8 +461,10 @@ def cell_criteria(stats, ex, boot):
     out["evaluable"] = bool(ev)
     out["cell_pass"] = any(r["passed"] for r in ev)
     out["cell_beneficial"] = any(r["beneficial"] for r in ev)
-    out["oracle_not_better"] = bool(ev) and not any(r["oracle_better_than_rand"] for r in ev)
+    known = [r["oracle_better_than_rand"] for r in ev if r["oracle_better_than_rand"] is not None]
+    out["oracle_not_better"] = bool(known) and not any(known)
     out["not_better_than_all"] = bool(ev) and not any(r["better_than_all"] for r in ev)
+    out["p2_not_evaluated"] = bool(ev) and all(r["p2"] is None for r in ev)
     return out
 
 
@@ -587,11 +609,14 @@ def cell_table_lines(results):
             r = cr["per_S"][S]
             if not r["evaluable"]:
                 return "chưa đánh giá được"
-            return (f"P1 {'ok' if r['p1'] else 'no'}, P2 {'ok' if r['p2'] else 'no'}, P3 {'ok' if r['p3'] else 'no'}; "
+            p2 = "n/a (RAND không chạy)" if r["p2"] is None else ("ok" if r["p2"] else "no")
+            return (f"P1 {'ok' if r['p1'] else 'no'}, P2 {p2}, P3 {'ok' if r['p3'] else 'no'}; "
                     f"P4 {'ok' if r['p4_better_than_conf'] else 'no'}; chi phí {_f(r['cost1'], 2)}")
         notes = list(cr["notes"])
         if cr.get("evaluable") and cr["oracle_not_better"]:
             notes.append("(c) ORACLE không hơn RAND")
+        if cr.get("p2_not_evaluated"):
+            notes.append("P2 và ORACLE không chạy")
         if cr.get("evaluable") and cr["not_better_than_all"]:
             notes.append("(b) chọn lọc không hơn ALL")
         L.append(f"| {exp}/{method} | {lab('s_rs')} | {lab('s_hybrid')} | "
@@ -629,9 +654,11 @@ def write_report_md(path, exps, results, rows, interp, extras=False, title="Repo
             if not r["evaluable"]:
                 L.append(f"- {S}: {r['why']}")
                 continue
+            vs_rand = f"vs RAND {_ci_s(r['d_rand'])} | {_ci_s(r['g_rand'])}" if "d_rand" in r else "vs RAND: không chạy"
+            orc_rand = f"ORACLE - RAND (KL) {_ci_s(r['d_oracle_rand'])}" if r.get("d_oracle_rand") else "ORACLE - RAND: không chạy"
             L.append(f"- {S} (hiệu số ghép cặp theo seed, KL | Avg Gap; điểm [CI 95%]): vs ALL {_ci_s(r['d_all'])} | {_ci_s(r['g_all'])}; "
-                     f"vs RAND {_ci_s(r['d_rand'])} | {_ci_s(r['g_rand'])}; vs conf_O {_ci_s(r['d_conf'])} | {_ci_s(r['g_conf'])}; "
-                     f"ORACLE - RAND (KL) {_ci_s(r['d_oracle_rand'])}; cải thiện (phụ) {_f(r['improve'], 3)}; "
+                     f"{vs_rand}; vs conf_O {_ci_s(r['d_conf'])} | {_ci_s(r['g_conf'])}; "
+                     f"{orc_rand}; cải thiện (phụ) {_f(r['improve'], 3)}; "
                      f"chi phí 1 seed {_f(r['cost1'], 3)}, 3 seed {_f(r['cost3'], 3)}; "
                      f"T_select + T_unlearn(U) < T_unlearn(ALL): {r.get('cheaper_than_all', 'n/a')}")
         L.append("")
@@ -744,7 +771,12 @@ def write_summary(out, per_fs, flags, extras=False):
             if isinstance(k, tuple):
                 S_.append(f"| {k[1]}/{k[2]} | {k[3]} | {np.mean(v):.4f} ± {np.std(v):.4f} ({len(v)}) |")
         S_.append("")
-    S_.append("Cell đạt nếu tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3. "
+    if any(cr.get("p2_not_evaluated") for d in per_fs.values() for cr in d["results"].values()):
+        S_.append("**RAND và ORACLE không được chạy** (tắt bằng `###` trong `select_v3.strategy_ids`). Hệ quả: P2 (hơn RAND cùng cỡ), cận trên "
+                  "ORACLE, kết cục (c) và cổng ORACLE >= RAND không đánh giá được. Một ô 'đạt' khi đó chỉ có nghĩa P1 (hơn ALL) và P3 (chi phí) "
+                  "đúng; không phân biệt được lợi ích đến từ chọn đúng mẫu hay chỉ từ việc chọn ít mẫu hơn. Muốn kết luận đầy đủ như mục 6, "
+                  "bật lại RAND (và ORACLE).\n")
+    S_.append("Cell đạt nếu tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3 (P2 chỉ khi RAND được chạy). "
               "'Hơn' nghĩa là KL(R||U) VÀ Avg Gap đều thấp hơn, với cả hai hiệu số ghép cặp (theo seed và theo mẫu F_test) có khoảng tin cậy "
               "không chứa 0. P1 (chính): hơn ALL, ở cùng số bước (mốc 1.0 T*). P2: hơn RAND cùng cỡ. "
               "P3 (chi phí): T_total / T_retrain <= 0.30 (xét theo T_select một seed R_s, cách dùng thực tế; cột ba seed nằm trong `report_fs*.md`). "

@@ -34,25 +34,37 @@ def _df(n=500, seed=0):
 
 
 def test_strategies():
+    import inspect
+    from src import select_v3
     p1, p2, p3 = strategy_ids()
     ids = p1 + p2
-    assert len(ids) == 21 and len(set(ids)) == 21, "mỗi ô 21 run: 7 chiến lược x 3 seed"
-    assert p3 == [], "không còn pha seed phụ: mọi chiến lược chạy 3 seed ngay từ đầu (mục 5)"
-    for fam in ("ALL", "ORACLE", "conf_O"):
-        assert {f"{fam}_k{k}" for k in C.V3_SEEDS} <= set(ids), fam
+    fams = {family_of(x) for x in ids}
+    # ORACLE và RAND đang tắt bằng ### : mỗi ô 12 run (ALL, s_rs, s_hybrid, conf_O x 3 seed), 72 run tổng
+    assert fams == {"ALL", "s_rs", "s_hybrid", "conf_O"} and len(ids) == 12 and len(set(ids)) == 12, fams
+    assert p1 == [f"ALL_k{k}" for k in C.V3_SEEDS] and p3 == [], "không còn pha seed phụ: mọi chiến lược chạy 3 seed ngay từ đầu (mục 5)"
+    assert len(C.V3_METHODS) * len(ids) * 2 == 72
+    # bỏ ### thì ORACLE và RAND quay lại: 21 run mỗi ô, 126 run tổng
+    src = inspect.getsource(select_v3.strategy_ids)
+    assert src.count("###") == 2 and "ORACLE" in src and "RAND_" in src
+    ns = dict(C=C, parse_extras=select_v3.parse_extras)
+    exec(src.replace("### ", ""), ns)
+    full = sum(ns["strategy_ids"](), [])
+    assert len(full) == 21 and len(set(full)) == 21 and {f"{f}_k{k}" for f in ("ALL", "ORACLE", "conf_O") for k in C.V3_SEEDS} <= set(full)
+    assert len(C.V3_METHODS) * len(full) * 2 == 126, "126 run của bước 2 khi bật lại ORACLE và RAND"
     assert len(strategy_ids(True)[2]) == 12 and len(strategy_ids(("same_epoch",))[2]) == 3
     assert len(strategy_ids(("topm", "same_epoch"))[2]) == 15
     assert family_of("ALL_k1") == "ALL" and family_of("conf_O_k2") == "conf_O" and family_of("ORACLE_k0") == "ORACLE"
     assert family_of("s_rs_k2") == "s_rs" and family_of("RAND_s_hybrid_k1") == "RAND_s_hybrid"
     assert family_of("s_hybrid_top100_k0") == "s_hybrid_top100" and family_of("ALL_ep_k1") == "ALL_ep"
     assert seed_of("ALL_k0") == 0 and seed_of("ALL_k2") == 2 and seed_of("s_rs_k1") == 1 and seed_of("ALL_ep_k2") == 2
-    assert len(C.V3_METHODS) * len(ids) * 2 == 126, "126 run của bước 2"
 
 
 def test_selection():
     df = _df()
     masks, info = make_selection(df)
-    assert set(masks) == set(strategy_ids()[0] + strategy_ids()[1] + strategy_ids()[2])
+    assert set(strategy_ids()[0] + strategy_ids()[1] + strategy_ids()[2]) <= set(masks)
+    assert all(f"ORACLE_k{k}" in masks and f"RAND_{S}_k{k}" in masks for k in C.V3_SEEDS for S in ("s_rs", "s_hybrid")), \
+        "tập của ORACLE và RAND vẫn được tính sẵn để bật lại không cần tính lại"
     assert np.array_equal(masks["ALL_k1"], masks["ALL_k0"]) and np.array_equal(masks["conf_O_k2"], masks["conf_O_k0"])
     assert np.array_equal(masks["ORACLE_k2"], masks["ORACLE_k0"]), "tập chọn giống nhau giữa các seed unlearn"
     assert masks["ALL_k0"].all() and len(masks["ALL_k0"]) == 500
@@ -284,6 +296,18 @@ def test_criteria():
     d, lo, hi = boot_diff(np.zeros((3, 250)), np.ones((3, 250)), boot)
     assert d == -1.0 and hi < 0
     assert boot_diff(np.zeros(250), np.ones(250), boot)[0] == -1.0, "mảng 1 chiều = một seed"
+    # RAND và ORACLE đang tắt: P2 không đánh giá, ô đạt chỉ cần P1 và P3
+    nr = {k: v for k, v in stats.items() if k not in ("ORACLE", "RAND_s_rs", "RAND_s_hybrid")}
+    stats["s_rs"]["cost1_med"] = 0.25
+    stats["ALL"] = _fstat(rng, 1.5, 0.2, 0.2, gap_ra=0.06, gap_ta=0.06, tunl_med=0.4)
+    nr["ALL"] = stats["ALL"]
+    cr = cell_criteria(nr, ex, boot)
+    r = cr["per_S"]["s_rs"]
+    assert r["evaluable"] and r["p2"] is None and r["p1"] and r["p3"] and r["passed"] and cr["cell_pass"]
+    assert cr["p2_not_evaluated"] and not cr["oracle_not_better"] and np.isnan(r["improve"]) and "d_rand" not in r
+    assert not cr["per_S"]["s_hybrid"]["passed"], "s_hybrid không hơn ALL nên không đạt dù P2 không đánh giá"
+    nr["ALL"] = _fstat(rng, 1.0, 0.45, 0.45, tunl_med=0.4)
+    assert not cell_criteria(nr, ex, boot)["per_S"]["s_rs"]["passed"], "thiếu RAND không làm P1 dễ hơn"
     ex2 = SimpleNamespace(kl0=np.full(250, 0.4), floor=np.full(250, 0.5), nT=250, ua_ps_R=ex.ua_ps_R, mia_ps_R=ex.mia_ps_R)   # KL(R||O) < sàn nhiễu
     assert cell_criteria(stats, ex2, boot)["notes"]
 
@@ -399,7 +423,7 @@ def test_invalid_runs():
         open(os.path.join(d, "DONE"), "w").close()
         json.dump(dict(stop_reason=stop, n_ckpt=n_ckpt), open(os.path.join(d, "log.json"), "w"))
     mk("ALL_k0", "max_steps", 20)
-    mk("ORACLE_k0", "nan", 12)                                # NaN nhưng có checkpoint hữu hạn: vẫn INVALID
+    mk("conf_O_k0", "nan", 12)                                # NaN nhưng có checkpoint hữu hạn: vẫn INVALID
     mk("s_rs_k0", "max_steps", 0)                             # 0 checkpoint: INVALID
     mk("s_rs_k1", "max_steps", 30)
     assert invalid_runs(root, "A", "neggrad") == (2, 4)

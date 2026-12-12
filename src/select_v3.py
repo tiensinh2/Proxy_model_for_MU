@@ -21,14 +21,17 @@ def parse_extras(extras):
     return "topm" in ex, "same_epoch" in ex
 
 
-# Thứ tự chiến lược (mục 2, 5): mọi chiến lược chạy 3 seed unlearn (ALL, ORACLE, conf_O cũng vậy). Pha 1 (ALL, ORACLE, RAND)
-# rồi cổng ORACLE >= RAND, pha 2 (s_rs, s_hybrid, conf_O). Mỗi ô (dataset, phương pháp) = 3 x 7 = 21 run. Pha 3 chỉ còn các
-# biến thể phụ (top-m với --extras; ALL cùng số epoch với --same-epoch), không thuộc 126 run chính.
+# Thứ tự chiến lược (mục 2, 5): mọi chiến lược chạy 3 seed unlearn.
+# ĐANG TẮT: ORACLE và RAND (hai họ RAND cùng cỡ, cho s_rs và s_hybrid), để giảm số run từ 21 xuống 12 mỗi ô (72 run tổng).
+# Muốn chạy lại: bỏ `###` ở hai dòng phase1 bên dưới (các tập của chúng vẫn được tính sẵn trong selection.npz). Khi tắt, P2, cận trên
+# ORACLE, kết cục (c) và cổng ORACLE >= RAND không đánh giá được; summary.md ghi rõ điều đó.
+# Pha 1 (ALL), pha 2 (s_rs, s_hybrid, conf_O). Pha 3 chỉ còn các biến thể phụ (top-m với --extras; ALL cùng số epoch với --same-epoch).
 def strategy_ids(extras=False):
     topm, same_epoch = parse_extras(extras)
     ks = C.V3_SEEDS
-    phase1 = [f"ALL_k{k}" for k in ks] + [f"ORACLE_k{k}" for k in ks] + \
-             [f"RAND_{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in ks]
+    phase1 = [f"ALL_k{k}" for k in ks]
+    ### phase1 += [f"ORACLE_k{k}" for k in ks]                                                      # cận trên, cần R
+    ### phase1 += [f"RAND_{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in ks]                      # đối chứng cùng cỡ (P2)
     phase2 = [f"{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in ks] + [f"conf_O_k{k}" for k in ks]
     phase3 = []
     if topm:
