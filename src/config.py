@@ -104,13 +104,16 @@ V3_RS_VARIANT = "rand_f0.2"             # R_s của v2 dùng để chọn: rand,
 V3_SEEDS = (0, 1, 2)
 V3_TOPM = (100, 200)                    # phụ: chọn theo hạng cố định top-m (chỉ khi --extras)
 V3_RETAIN_EVAL_N = 1000 if DEV else 10000   # DEV: nhỏ để kiểm tra nhanh
-V3_MAX_CKPT = 60                        # tối đa 60 checkpoint (chưa kể điểm xuất phát U = O); lịch: ckpt_schedule()
-V3_DELTAS = (0.5, 1.0, 2.0)             # độ giảm test acc (điểm phần trăm); 1.0 là chính
-V3_PRIMARY_DELTA = 1.0
-V3_P2_MARGIN = 0.10                     # đề xuất trong spec; PHẢI được chốt trước khi chạy (--freeze --p2-margin)
+V3_MAX_CKPT = 60                        # tối đa 60 checkpoint (chưa kể điểm xuất phát U = O); lịch: schedule_v3.ckpt_schedule()
+# Mục 5 (ngân sách bước cố định): mọi chiến lược trong cùng (dataset, phương pháp) chạy đúng cùng số bước T_max = 1.5 T*,
+# không có điều kiện dừng nào theo TA hay retain (chỉ dừng khi loss NaN). T* = best_step của bộ hparams đã đóng băng.
+V3_MILESTONES = (0.25, 0.5, 0.75, 1.0, 1.5)   # mốc đánh giá, nhân với T*; làm tròn lên bội của V3_STEP_ROUND
+V3_MAIN_MILESTONE = 1.0                 # mốc chính: mọi tiêu chí P1-P4 và chi phí tính ở mốc này
+V3_TMAX_FACTOR = max(V3_MILESTONES)     # T_max = 1.5 T*
+V3_STEP_ROUND = 5
+V3_INTERP_DELTAS = (1.0, 2.0, 3.0, 5.0)  # phân tích phụ: nội suy tại TA drop = delta (đo trên tune_test_idx)
 V3_P3_MIN = 0.5
 V3_CELLS_REQUIRED = 5                   # đạt P1, P2, P3 ở ít nhất 5 trong 6 ô
-V3_NEGGRAD_RETAIN_DROP = 0.05           # NegGrad dừng khi retain acc giảm quá 5 điểm
 V3_MIA_MIN_N = 5
 V3_MIA_N = 500                          # mẫu test cố định và mẫu retain cố định để huấn luyện bộ phân loại MIA
 V3_COST_MAX = 0.30                      # trần chi phí: T_total / T_retrain

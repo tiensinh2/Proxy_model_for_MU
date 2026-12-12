@@ -4,7 +4,9 @@ Quy ước chung: bắt đầu từ trọng số O; forget = tập U (một ph�
 BatchNorm giữ thống kê chạy (eval) khi unlearn; tham số affine của BN vẫn được cập nhật.
 Sửa lỗi NaN (mục 3b): kiểm tra isfinite(loss) mỗi bước (dừng, giữ checkpoint hữu hạn gần nhất, stop_reason = nan); gradient
 clipping theo norm (NegGrad, SCRUB); KHÔNG dùng AMP fp16 cho các bước tối đa hóa loss (NegGrad, bước max của SCRUB);
-SCRUB tính KL bằng log_softmax (không có log(0)); lịch checkpoint dày (ckpt_schedule).
+SCRUB tính KL bằng log_softmax (không có log(0)); lịch checkpoint dày (schedule_v3.ckpt_schedule).
+Mục 5 (ngân sách bước cố định): KHÔNG có điều kiện dừng nào theo TA hay retain; chỉ dừng khi loss NaN, hoặc khi hook `on_ckpt`
+(chỉ Optuna dùng) trả lý do dừng.
 """
 import time
 
@@ -15,6 +17,7 @@ import torch.nn.functional as F
 from . import config as C
 from .data import predict
 from .model import ResNet18
+from .schedule_v3 import ckpt_schedule                  # noqa: F401  (giữ tên cũ ở đây cho tests và tune_v3)
 
 
 def load_model(path, device, num_classes=C.V2_NUM_CLASSES):
@@ -28,17 +31,6 @@ def freeze_bn_stats(model):
     for mod in model.modules():
         if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm):
             mod.eval()
-
-
-def ckpt_schedule(total, max_ckpt=None):
-    """Mỗi 1 bước trong 10 bước đầu, mỗi 5 bước tới bước 100, sau đó mỗi 25 bước; tối đa max_ckpt (60) checkpoint,
-    không vượt `total` bước. Không gồm bước 0 (điểm xuất phát U = O)."""
-    max_ckpt = max_ckpt or C.V3_MAX_CKPT
-    steps, s = [], 1
-    while len(steps) < max_ckpt and s <= total:
-        steps.append(s)
-        s += 1 if s < 10 else (5 if s < 100 else 25)
-    return steps
 
 
 def total_steps_of(method, hp):
@@ -75,7 +67,7 @@ def distill_kl(s_logits, t_logits, T):
 # ============================================================================
 @torch.no_grad()
 def eval_model(model, ctx):
-    """TA (test acc trên tập test trừ 500 mẫu MIA-test), RA (retain_eval), logits F (fp32) và logits của 500 mẫu
+    """TA (test acc trên ta_idx), TA phụ trên tune_test_idx (dùng đo TA drop ở mục 5), RA (retain_eval), logits F (fp32) và logits của 500 mẫu
     MIA-test và 500 mẫu MIA-retain (fp32). TA và RA tính tại chỗ (fp16 trên GPU), chỉ lưu số."""
     d = ctx.data
     model.eval()
@@ -90,10 +82,12 @@ def eval_model(model, ctx):
         return correct / len(y)
 
     ta = acc(d.Xte[ctx.ta_idx_t], d.yte[ctx.ta_idx_t])
+    tt = getattr(ctx, "tune_test_idx_t", None)               # TA trên tune_test_idx (2,000 mẫu, không phải test báo cáo): mục 5
+    ta_tune = acc(d.Xte[tt], d.yte[tt]) if tt is not None else float("nan")
     ids = ctx.retain_eval_ids_t
     ra = acc(d.X[ids], d.train_label[ids])
     lf = predict(model, d, d.X[d.F_ids])
-    return dict(test_acc=ta, retain_acc=ra, logits_F=lf, finite=bool(np.isfinite(lf).all()),
+    return dict(test_acc=ta, tune_test_acc=ta_tune, retain_acc=ra, logits_F=lf, finite=bool(np.isfinite(lf).all()),
                 logits_mia_test=predict(model, d, d.Xte[ctx.mia_test_idx_t]),
                 logits_mia_retain=predict(model, d, d.X[ctx.mia_retain_idx_t]))
 
@@ -124,15 +118,17 @@ def salun_mask(model, ctx, f_ids, f_lab, ratio):
 # ============================================================================
 # Vòng unlearn
 # ============================================================================
-def run_unlearn(method, hp, ctx, forget_mask, seed, total_steps=None, eval_fn=None, on_ckpt=None):
+def run_unlearn(method, hp, ctx, forget_mask, seed, total_steps=None, eval_fn=None, on_ckpt=None, ckpt_steps=None):
     """Chạy một lần unlearn. `eval_fn(model)` mặc định là eval_model; `on_ckpt(step, ev, cks)` (dùng cho Optuna) trả về
     chuỗi lý do để dừng sớm hoặc None. Trả dict: steps, loss, train_seconds_cum (thời gian train tích lũy tới từng
     checkpoint, loại eval và lưu file), stop_reason, seconds, extra, evals (danh sách kết quả eval, phần tử 0 là U = O);
     nếu eval là eval_model thì thêm các mảng test_acc, retain_acc, logits_F, logits_mia_test, logits_mia_retain.
-    stop_reason: max_steps | retain_drop | nan | <lý do của on_ckpt>. Khi NaN: dừng và GIỮ checkpoint hữu hạn gần nhất."""
+    stop_reason: max_steps | nan | <lý do của on_ckpt>. Khi NaN: dừng và GIỮ checkpoint hữu hạn gần nhất.
+    `ckpt_steps`: lịch checkpoint tường minh (mục 5: phải chứa các mốc theo T*); nếu None thì dùng lịch dày mặc định tới `total_steps`.
+    Không có điều kiện dừng nào theo TA hay retain acc."""
     d, dev = ctx.data, ctx.device
     total = int(total_steps or total_steps_of(method, hp))
-    sched = ckpt_schedule(total)
+    sched = sorted({int(x) for x in ckpt_steps if int(x) <= total}) if ckpt_steps is not None else ckpt_schedule(total)
     sched_set = set(sched)
     eval_fn = eval_fn or (lambda m: eval_model(m, ctx))
     pos = torch.as_tensor(np.where(forget_mask)[0], device=dev)
@@ -272,11 +268,6 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, total_steps=None, eval_fn=No
             ck_loss.append(float(np.mean(recent)))
             ck_time.append(t_train)
             recent = []
-            ra_cur = ev.get("retain_acc", ev.get("ra"))
-            ra_0 = cks[0].get("retain_acc", cks[0].get("ra"))
-            if method == "neggrad" and ra_cur is not None and ra_0 is not None and ra_cur < ra_0 - C.V3_NEGGRAD_RETAIN_DROP:
-                stop = "retain_drop"                      # kiểm tra tại MỌI checkpoint
-                break
             if on_ckpt is not None:
                 r = on_ckpt(step, ev, cks)
                 if r:
@@ -296,6 +287,7 @@ def run_unlearn(method, hp, ctx, forget_mask, seed, total_steps=None, eval_fn=No
                stop_reason=stop, seconds=secs, extra=extra, evals=cks)
     if "logits_F" in cks[0] and "logits_mia_test" in cks[0]:
         out.update(test_acc=np.array([c["test_acc"] for c in cks]), retain_acc=np.array([c["retain_acc"] for c in cks]),
+                   tune_test_acc=np.array([c.get("tune_test_acc", float("nan")) for c in cks]),
                    logits_F=np.stack([c["logits_F"] for c in cks]).astype(np.float32),
                    logits_mia_test=np.stack([c["logits_mia_test"] for c in cks]).astype(np.float32),
                    logits_mia_retain=np.stack([c["logits_mia_retain"] for c in cks]).astype(np.float32))

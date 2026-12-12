@@ -13,14 +13,28 @@ def _stop(msg):
     raise SystemExit(4)
 
 
-# Thứ tự chiến lược: pha 1 (ALL, ORACLE, RAND) rồi cổng ORACLE >= RAND, pha 2 (s_rs, s_hybrid, conf_O: 90 run cho cả hai dataset
-# và ba phương pháp), pha 3 (seed 1, 2 của ALL và conf_O, mục 8; cộng top-m nếu --extras).
+def parse_extras(extras):
+    """`extras`: False/True (True = top-m, tương thích bản cũ) hoặc tuple/set tên từ {'topm', 'same_epoch'} -> (topm, same_epoch)."""
+    if isinstance(extras, bool) or extras is None:
+        return bool(extras), False
+    ex = set(extras)
+    return "topm" in ex, "same_epoch" in ex
+
+
+# Thứ tự chiến lược (mục 2, 5): mọi chiến lược chạy 3 seed unlearn (ALL, ORACLE, conf_O cũng vậy). Pha 1 (ALL, ORACLE, RAND)
+# rồi cổng ORACLE >= RAND, pha 2 (s_rs, s_hybrid, conf_O). Mỗi ô (dataset, phương pháp) = 3 x 7 = 21 run. Pha 3 chỉ còn các
+# biến thể phụ (top-m với --extras; ALL cùng số epoch với --same-epoch), không thuộc 126 run chính.
 def strategy_ids(extras=False):
-    phase1 = ["ALL", "ORACLE"] + [f"RAND_{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in C.V3_SEEDS]
-    phase2 = [f"{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in C.V3_SEEDS] + ["conf_O"]
-    phase3 = [f"{b}_k{k}" for b in ("ALL", "conf_O") for k in C.V3_SEEDS[1:]]
-    if extras:
-        phase3 += [f"{s}_top{m}_k{k}" for s in ("s_rs", "s_hybrid") for m in C.V3_TOPM for k in C.V3_SEEDS]
+    topm, same_epoch = parse_extras(extras)
+    ks = C.V3_SEEDS
+    phase1 = [f"ALL_k{k}" for k in ks] + [f"ORACLE_k{k}" for k in ks] + \
+             [f"RAND_{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in ks]
+    phase2 = [f"{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in ks] + [f"conf_O_k{k}" for k in ks]
+    phase3 = []
+    if topm:
+        phase3 += [f"{s}_top{m}_k{k}" for s in ("s_rs", "s_hybrid") for m in C.V3_TOPM for k in ks]
+    if same_epoch:
+        phase3 += [f"ALL_ep_k{k}" for k in ks]
     return phase1, phase2, phase3
 
 
@@ -67,31 +81,40 @@ def check_scores_columns(df):
 
 def make_selection(df, extras=False):
     """-> (masks: {strategy_id: bool(500)}, info: {...}). Mọi điểm S lấy từ logits R_s đã lưu (qua scores.csv);
-    R và R2 chỉ dùng cho nhãn đáp án (hiệu chuẩn θ) và ORACLE."""
+    R và R2 chỉ dùng cho nhãn đáp án (hiệu chuẩn θ) và ORACLE. Mọi chiến lược có đủ ba seed unlearn: tập chọn của ALL, ORACLE,
+    conf_O giống nhau giữa các seed (chỉ seed chạy khác); S_k và RAND_S_k dùng seed R_s = k (ghép cặp với seed unlearn k)."""
+    topm, same_epoch = parse_extras(extras)
     check_scores_columns(df)
     n = len(df)
     cal = (df["split"] == "cal").to_numpy()
     test = (df["split"] == "test").to_numpy()
     label = df["s_main"].to_numpy() >= C.V3_NEED_TAU
     masks, info = {}, {}
-    masks["ALL"] = np.ones(n, bool)
-    masks["ORACLE"] = label.copy()
     info["label"] = dict(n_need=int(label.sum()), n_need_cal=int(label[cal].sum()),
                          n_need_test=int(label[test].sum()))
+
+    def thr_info(m, th, ba_cal):
+        return dict(theta=th, ba_cal=ba_cal, ba_test=balanced_accuracy(m[test], label[test]),
+                    n_selected=int(m.sum()), n_selected_test=int((m & test).sum()),
+                    tpr_test=float((m & label)[test].sum() / max(label[test].sum(), 1)),
+                    tnr_test=float((~m & ~label)[test].sum() / max((~label)[test].sum(), 1)))
 
     def add_threshold(sid, score):
         th, ba_cal = balanced_accuracy_threshold(score, label, cal)
         m = score >= th
         masks[sid] = m
-        info[sid] = dict(theta=th, ba_cal=ba_cal, ba_test=balanced_accuracy(m[test], label[test]),
-                         n_selected=int(m.sum()), n_selected_test=int((m & test).sum()),
-                         tpr_test=float((m & label)[test].sum() / max(label[test].sum(), 1)),
-                         tnr_test=float((~m & ~label)[test].sum() / max((~label)[test].sum(), 1)))
+        info[sid] = thr_info(m, th, ba_cal)
 
-    add_threshold("conf_O", df["s_conf_O"].to_numpy())
-    for k in C.V3_SEEDS[1:]:                                       # seed unlearn phụ: cùng tập, chỉ khác seed chạy
-        masks[f"ALL_k{k}"] = masks["ALL"].copy()
-        masks[f"conf_O_k{k}"] = masks["conf_O"].copy()
+    # chiến lược không phụ thuộc seed R_s: cùng một tập cho cả ba seed unlearn
+    th_c, ba_c = balanced_accuracy_threshold(df["s_conf_O"].to_numpy(), label, cal)
+    conf = df["s_conf_O"].to_numpy() >= th_c
+    for k in C.V3_SEEDS:
+        masks[f"ALL_k{k}"] = np.ones(n, bool)
+        masks[f"ORACLE_k{k}"] = label.copy()
+        masks[f"conf_O_k{k}"] = conf.copy()
+        info[f"ALL_k{k}"] = dict(n_selected=n, n_selected_test=int(test.sum()))
+        info[f"ORACLE_k{k}"] = dict(n_selected=int(label.sum()), n_selected_test=int((label & test).sum()))
+        info[f"conf_O_k{k}"] = thr_info(conf, th_c, ba_c)
     for si, (S, pre) in enumerate((("s_rs", "om_p_Rs"), ("s_hybrid", "kl_RsO"))):
         for k in C.V3_SEEDS:
             score = df[f"{pre}__{C.V3_RS_VARIANT}__s{k}"].to_numpy()
@@ -102,13 +125,19 @@ def make_selection(df, extras=False):
             r[rng.choice(n, size=size, replace=False)] = True        # ngẫu nhiên cùng cỡ, rng theo k
             masks[f"RAND_{S}_k{k}"] = r
             info[f"RAND_{S}_k{k}"] = dict(n_selected=size, n_selected_test=int((r & test).sum()))
-            if extras:
+            if topm:
                 for m in C.V3_TOPM:
                     t = np.zeros(n, bool)
                     t[np.argsort(-score, kind="stable")[:m]] = True
                     masks[f"{S}_top{m}_k{k}"] = t
                     info[f"{S}_top{m}_k{k}"] = dict(n_selected=m, n_selected_test=int((t & test).sum()),
                                                     ba_test=balanced_accuracy(t[test], label[test]))
+    if same_epoch:                                                  # biến thể cùng số epoch trên forget set (mục 5)
+        for k in C.V3_SEEDS:
+            n_u = max(int(masks[f"s_hybrid_k{k}"].sum()), 1)
+            masks[f"ALL_ep_k{k}"] = np.ones(n, bool)
+            info[f"ALL_ep_k{k}"] = dict(n_selected=n, n_selected_test=int(test.sum()), step_scale=float(n) / n_u,
+                                        ref="s_hybrid", n_ref=n_u)
     return masks, info
 
 

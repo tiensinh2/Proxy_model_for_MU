@@ -61,7 +61,7 @@ Tất cả bắt đầu từ trọng số O, forget set = tập unlearn U (hoặ
 
 | Phương pháp | Mô tả và việc cần kiểm tra |
 |---|---|
-| NegGrad | gradient ascent trên U; dừng khi retain acc giảm quá 5 điểm. (NegGrad+, thêm CE trên retain, là phụ.) |
+| NegGrad | gradient ascent trên U; chạy đủ số bước của mục 5 (không dừng theo retain acc). (NegGrad+, thêm CE trên retain, là phụ.) |
 | SCRUB | teacher là O; student luân phiên bước tối đa hóa KL với teacher trên U và bước tối thiểu hóa KL cộng CE trên retain. **Lấy siêu tham số theo bài gốc hoặc repo tham chiếu, kiểm tra lại** |
 | SalUn | tính mặt nạ saliency từ độ lớn gradient của loss quên trên U, giữ top phần trăm trọng số (bài gốc dùng mặc định cho phân loại; **kiểm tra lại**), rồi random label trên U chỉ cập nhật trọng số trong mặt nạ |
 
@@ -71,7 +71,7 @@ Tất cả bắt đầu từ trọng số O, forget set = tập unlearn U (hoặ
 Lần chạy đầu: NegGrad và SCRUB bị **NaN** gần như mọi run (NegGrad A 10/14 NaN, các run còn lại sập TA −71 đến −74 điểm; NegGrad B 14/14 NaN; SCRUB 27/28 NaN), nên chưa có số nào dùng được. SalUn (lr 1e-2) mất 5–10 điểm TA ngay checkpoint đầu. Yêu cầu:
 1. **Bảo vệ NaN:** kiểm tra `isfinite(loss)` mỗi bước; khi NaN thì dừng, **giữ checkpoint hữu hạn gần nhất** và ghi `stop_reason = nan`. Kiểm tra có đang dùng AMP fp16 không (tắt cho các bước tối đa hóa loss) và có `log(0)` trong SCRUB không (dùng `log_softmax`).
 2. **Gradient clipping** (norm) cho NegGrad và SCRUB, là siêu tham số được tìm bằng Optuna.
-3. **Checkpoint dày:** mỗi 1 bước trong 10 bước đầu, mỗi 5 bước tới bước 100, sau đó mỗi 25 bước, tối đa 60 checkpoint. Điều kiện dừng `retain_drop` kiểm tra tại mọi checkpoint.
+3. **Checkpoint dày:** mỗi 1 bước trong 10 bước đầu, mỗi 5 bước tới bước 100, sau đó mỗi 25 bước, tối đa 60 checkpoint. Không có điều kiện dừng theo `retain_drop` hay TA (mục 5); chỉ đo và ghi. Lịch checkpoint phải chứa các mốc `{0.25, 0.5, 0.75, 1.0, 1.5} × T*` của phương pháp.
 4. **Báo trạng thái trung thực:** nếu một phương pháp có bất kỳ run NaN hoặc 0 checkpoint nào thì `summary.md` ghi `INVALID (n/N run NaN)` cho phương pháp đó ở dataset đó; không in "xong" và không tính vào ước lượng thời gian. Pipeline kết thúc với `lỗi: có` nếu có phương pháp INVALID.
 
 ## 3c. Tìm siêu tham số bằng Optuna (bản sửa sau lần Optuna đầu)
@@ -118,16 +118,33 @@ Reference là R (R2 để ước lượng sàn nhiễu). Tính trên F_test, tá
 
 Lưu mỗi checkpoint: logits F (500 × 100), logits 500 mẫu MIA-test và 500 mẫu MIA-retain, và các số UA/RA/TA. Không lưu logits toàn bộ test hay retain; TA, RA tính tại chỗ rồi chỉ lưu số.
 
-**Bảng báo cáo chính** (mỗi dataset × phương pháp × chiến lược, ở mức δ ∈ {0.5, 1, 2}): UA, RA, TA, MIA, Avg Gap, KL(R ‖ U), Leak_KL, OverForget_KL, T_total / T_retrain. Không bỏ cột nào chỉ vì kết quả xấu.
+**Bảng báo cáo chính** (mỗi dataset × phương pháp × chiến lược, ở mốc 1.0 T*, kèm 4 mốc phụ ở mục 5): UA, RA, TA, MIA, Avg Gap, KL(R ‖ U), Leak_KL, OverForget_KL, T_total / T_retrain. Không bỏ cột nào chỉ vì kết quả xấu.
 
-## 5. Cách so sánh (cùng utility)
-Không so ở cùng số bước. Với mỗi (dataset, phương pháp, chiến lược): lấy checkpoint đầu tiên mà test acc giảm ≥ δ điểm, δ ∈ {0.5, 1, 2}; chưa đạt thì ghi "không đạt". Vẽ đường KL(R ‖ U) theo độ giảm test acc (Pareto) cho mọi chiến lược, mỗi phương pháp một hình. Khoảng tin cậy: bootstrap 2000 lần theo mẫu F_test, so ghép cặp giữa các chiến lược. Với chiến lược có 3 seed, báo cáo trung bình và khoảng giữa 3 seed.
+## 5. Cách so sánh: ngân sách bước cố định (thay cho cổng "đạt δ")
+**Bỏ cổng dừng theo độ giảm TA.** Cổng cũ (dừng ở checkpoint đầu tiên TA giảm ≥ δ) bị bỏ vì: (i) trộn tốc độ với chất lượng, các chiến lược dừng ở số bước rất khác nhau; (ii) dùng TA làm tín hiệu dừng, nếu đo trên test báo cáo thì dùng held-out để quyết định unlearn; (iii) nhiễu, một checkpoint đầu tiên vượt ngưỡng làm điểm dừng nhảy.
+
+**Quy tắc:** trong cùng một (dataset, phương pháp), mọi chiến lược (ALL, ORACLE, RAND, s_rs, s_hybrid, conf_O, ...) dùng **cùng hparams, cùng batch size, cùng seed unlearn, và chạy đúng cùng số bước** `T_max = 1.5 × T*`. Không có điều kiện dừng nào theo TA hay retain. Chỉ dừng sớm khi loss NaN (giữ checkpoint hữu hạn gần nhất, ghi `stop_reason = nan`).
+
+**Mốc đánh giá (5 mốc, theo từng phương pháp):** `{0.25, 0.5, 0.75, 1.0, 1.5} × T*`, làm tròn lên bội của 5 bước, bắt buộc nằm trong lịch checkpoint (mục 3b).
+- `T*` của phương pháp m = `best_step` của bộ hparams đã đóng băng ở mục 3c, lấy trung vị trên 3 seed chạy lại ALL (A). Ước lượng sơ bộ từ tune curve: NegGrad ≈ 75 (đường cong dừng ở 75, kiểm tra lại từ trial), SalUn ≈ 95, SCRUB ≈ 350 (vẫn còn đang giảm ở 350, kiểm tra `max_iters` đủ để chạy tới 1.5 T*). Coder lấy số thật từ `optuna_trials_*.csv`, **không** dùng các số ước lượng này.
+- `T*` được **chốt và ghi vào `hparams.json` trước khi chạy bất kỳ chiến lược chọn nào** (s_rs, s_hybrid, conf_O, RAND, ORACLE). Mốc **1.0 T*** là **mốc chính**; các mốc còn lại là phụ để xem tính bền.
+- Thiên lệch cần ghi: `T*` rút ra từ ALL (mục 9), nên mốc chính có thể có lợi cho ALL. Hai mốc 0.75 và 1.5 T* kiểm tra điều đó.
+
+**Số seed:** mọi chiến lược chạy 3 seed unlearn (ALL, ORACLE, conf_O cũng vậy, không còn 1 run). Với chiến lược chọn bằng R_s, seed unlearn i ghép với seed R_s i (cùng khởi tạo, cùng thứ tự batch với ALL seed i). So sánh theo **hiệu số ghép cặp** theo seed (s_hybrid − ALL, s_hybrid − conf_O, s_hybrid − RAND), bootstrap 2000 lần theo mẫu F_test và theo seed. Báo cáo trung bình ± std theo seed cho **mọi** hàng, kể cả ALL.
+
+**Biến thể phụ (cùng utility, nội suy):** với δ ∈ {1, 2, 3, 5} điểm, nội suy trên đường cong giá trị chỉ số tại TA drop = δ, trong đó TA drop đo trên `tune_test_idx` (2,000 mẫu, không phải test báo cáo). Chỉ là phân tích phụ. Có thể thêm "tốt nhất trong các checkpoint có TA drop ≤ δ" làm cận trên, ghi rõ nó dùng R để chọn checkpoint và áp dụng giống nhau cho mọi chiến lược.
+
+**Biến thể phụ (cùng số epoch):** ALL (500 mẫu) thấy mỗi mẫu ít lần hơn tập đã chọn (khoảng 250 mẫu) khi cùng số bước và cùng batch size; đây là hiệu ứng thật của việc chọn nên giữ ở so sánh chính. Chạy thêm một biến thể cùng số epoch trên forget set để tách hiệu ứng này, chỉ báo cáo ở mốc 1.0 T*.
+
+**Đường cong:** với mỗi phương pháp, vẽ KL(R ‖ U), Avg Gap, forget acc và OverForget_KL theo số bước và theo TA drop, mỗi chiến lược một đường, kèm vùng min–max giữa 3 seed.
+
+**Bảng cấu hình mỗi run (bắt buộc):** `report_table` và `runs.csv` có đủ cột: dataset, phương pháp, chiến lược, seed R_s, seed unlearn, lr, momentum, wd, clip, bn_mode, ratio hoặc alpha, T*, số bước, TA drop (tune_test), stop_reason. Không có cột này thì không so sánh được cùng hparams.
 
 ## 6. Tiêu chí thành công (chốt trước khi chạy)
 **Mục tiêu đã chốt (bạn xác nhận):** chọn lọc phải **tốt hơn ALL** ở cùng utility; **không** đòi U gần R, vì khoảng cách tới R với phương pháp xấp xỉ vốn rất lớn. R chỉ là mốc để đo, không phải đích.
 
-Cho δ = 1 điểm (0.5 và 2 là phụ). Một "ô" là (dataset ∈ {A, B}) × (phương pháp ∈ {NegGrad, SCRUB, SalUn}), tổng 6 ô, mỗi ô tính trên từng forget set rồi tổng hợp. Chỉ số chính: **KL(R ‖ U)** và **Avg Gap** (mục 4). Cả hai phải cùng chiều.
-- **P1 (chính): hơn ALL.** KL(R ‖ U) và Avg Gap của s_rs hoặc s_hybrid thấp hơn ALL, hiệu số có khoảng tin cậy không chứa 0, ở cùng δ.
+Mọi so sánh ở **mốc chính 1.0 T*** (mục 5; các mốc khác là phụ). Một "ô" là (dataset ∈ {A, B}) × (phương pháp ∈ {NegGrad, SCRUB, SalUn}), tổng 6 ô, mỗi ô tính trên từng forget set rồi tổng hợp. Chỉ số chính: **KL(R ‖ U)** và **Avg Gap** (mục 4). Cả hai phải cùng chiều.
+- **P1 (chính): hơn ALL.** KL(R ‖ U) và Avg Gap của s_rs hoặc s_hybrid thấp hơn ALL, hiệu số có khoảng tin cậy không chứa 0, ở cùng số bước (mốc 1.0 T*), tính theo hiệu số ghép cặp 3 seed.
 - **P2: hơn RAND cùng cỡ** (chứng tỏ lợi ích đến từ chọn đúng mẫu, không chỉ từ chọn ít mẫu hơn), cùng điều kiện khoảng tin cậy.
 - **P3 (chi phí):** T_total / T_retrain ≤ 0.30 (mục 7b). ALL chỉ tốn ≈ 0.006 retrain, nên phải ghi rõ s_rs đắt hơn ALL khoảng 40 lần và chất lượng hơn bao nhiêu.
 - **P4 (báo cáo, không phải điều kiện đạt):** so với conf_O (khoảng tin cậy ghép cặp). Nếu s_rs không hơn conf_O có ý nghĩa thì kết luận ghi là "chọn lọc giúp, còn R_s chưa chứng minh được hơn cách chọn theo confidence của O".
@@ -140,7 +157,7 @@ Kết cục cần báo cáo trung thực: (a) đạt; (b) chọn lọc không h�
 Lưu ý: khi F gần như toàn mẫu cần quên (B: khoảng 80% need), ALL gần giống tập chọn, nên lợi ích dự kiến nhỏ hơn ở B so với A. Điều này không phải lỗi thiết kế, cần ghi nhận khi diễn giải.
 
 ## 7. Run và chi phí
-Mỗi ô: ALL (1) + s_rs (3) + s_hybrid (3) + RAND (6) + conf_O (1) + ORACLE (1) = 15 run. Sáu ô là 90 run. Mình chưa có số đo thời gian một run (SCRUB và SalUn thường nặng hơn NegGrad); **đo run đầu tiên mỗi phương pháp, in ước lượng tổng và so với quota Kaggle trước khi chạy tiếp.** Nếu quota không đủ, giảm theo thứ tự: chạy 1 seed R_s thay cho 3 (ghi rõ), rồi chỉ chạy dataset A trước. Không tự bỏ ô sau khi thấy kết quả.
+Mỗi ô: ALL (3 seed unlearn) + s_rs (3) + s_hybrid (3) + RAND (6) + conf_O (3) + ORACLE (3) = 21 run, mỗi run chạy đủ 1.5 T* bước, đánh giá ở 5 mốc cộng lịch dày. Sáu ô là 126 run (SalUn ≈ 100 s mỗi run ở T*≈95 → khoảng 150 s tới 1.5 T*; SCRUB với T*≈350 nặng hơn, đo run đầu tiên). Mình chưa có số đo thời gian một run (SCRUB và SalUn thường nặng hơn NegGrad); **đo run đầu tiên mỗi phương pháp, in ước lượng tổng và so với quota Kaggle trước khi chạy tiếp.** Nếu quota không đủ, giảm theo thứ tự: chạy 1 seed R_s thay cho 3 (ghi rõ), rồi chỉ chạy dataset A trước. Không tự bỏ ô sau khi thấy kết quả.
 
 ## 7b. Đo thời gian và chi phí so với retrain
 Mục tiêu: tổng chi phí của cách chọn + unlearn so với **một lần retrain đầy đủ (R)**, đo cùng GPU, cùng phiên Kaggle.
@@ -149,14 +166,14 @@ Mục tiêu: tổng chi phí của cách chọn + unlearn so với **một lần
 - Dùng `time.perf_counter()` với `torch.cuda.synchronize()` trước và sau mỗi đoạn. **Chỉ tính thời gian train/inference của chính bước đó**; loại thời gian eval, lưu checkpoint, ghi file. Ghi vào `timing.csv` (cột: dataset, method, strategy, seed, step, seconds, gpu_name, commit).
 - T_retrain = thời gian train R (50 epoch) của chính dataset đó trong lần chạy này. R2 chỉ dùng để xem độ lệch giữa hai lần đo.
 - T_select cho chiến lược s_rs / s_hybrid = T_train(R_s, f = 0.2, **một seed**) + T_infer(R_s trên F) + T_infer(O trên F, nếu dùng KL). Ghi cả hai: một seed (cách dùng thực tế) và ba seed (cách ta chạy trong thí nghiệm). conf_O chỉ tốn T_infer(O trên F). RAND tốn 0. ALL tốn 0.
-- T_unlearn = thời gian train cộng dồn tới checkpoint đạt mức utility δ ở mục 5 (không phải tới hết 30 checkpoint). Nếu không có checkpoint nào đạt δ thì ghi `not_reached`, không ngoại suy.
-- T_total = T_select + T_unlearn. Báo **T_total / T_retrain** cho từng ô (dataset × phương pháp × chiến lược × δ), kèm trung vị và khoảng min–max qua seed. Không gộp giữa các phương pháp.
+- T_unlearn = thời gian train cộng dồn tới mốc 1.0 T* (không phải tới 1.5 T*); ghi thêm thời gian tới các mốc phụ. Không ngoại suy.
+- T_total = T_select + T_unlearn. Báo **T_total / T_retrain** cho từng ô (dataset × phương pháp × chiến lược × mốc), kèm trung vị và khoảng min–max qua seed. Không gộp giữa các phương pháp.
 
 **Hai thứ phải nói rõ trong báo cáo:**
 1. θ được hiệu chuẩn bằng R và R2 (mục 2), tức cần retrain đầy đủ. Chi phí này **không** nằm trong T_total vì nó là chi phí của thí nghiệm, không phải của quy trình thực tế; nhưng vì vậy T_total/T_retrain là chi phí của một quy trình cần một quy tắc chọn θ không cần R (ví dụ hạng cố định, chưa kiểm chứng). Ghi cả hai cách đọc, không chọn cách đẹp hơn.
 2. ORACLE cần R và s_main nên **không có chi phí hợp lệ**, chỉ dùng làm mốc chất lượng.
 
-**Tiêu chí chi phí (chốt trước):** chiến lược chọn được coi là có lợi về chi phí nếu T_total / T_retrain ≤ 0.30 (trần ban đầu) ở mức δ đang xét **và** đạt P1–P3 ở mục 6. Nếu chỉ đạt chất lượng mà T_total / T_retrain > 0.30 thì báo là không đạt chi phí. Cũng báo T_total của chiến lược chọn so với T_unlearn của ALL: chọn mẫu chỉ đáng khi T_select + T_unlearn(U) < T_unlearn(F) hoặc khi chất lượng hơn rõ ràng ở cùng utility.
+**Tiêu chí chi phí (chốt trước):** chiến lược chọn được coi là có lợi về chi phí nếu T_total / T_retrain ≤ 0.30 (trần ban đầu) ở mốc 1.0 T* **và** đạt P1–P3 ở mục 6. Nếu chỉ đạt chất lượng mà T_total / T_retrain > 0.30 thì báo là không đạt chi phí. Cũng báo T_total của chiến lược chọn so với T_unlearn của ALL: chọn mẫu chỉ đáng khi T_select + T_unlearn(U) < T_unlearn(F) hoặc khi chất lượng hơn rõ ràng ở cùng utility.
 
 Lưu ý: nhiều phương pháp unlearn chạy ít bước hơn retrain nhiều lần, nên T_select (một R_s ≈ 0.23 retrain) có thể lớn hơn bản thân T_unlearn. Nếu vậy, T_total/T_retrain sẽ bị T_select chi phối; tách riêng hai cột để thấy rõ.
 

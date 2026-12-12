@@ -1,4 +1,10 @@
-"""v3: đánh giá chọn lọc ở cùng utility, chỉ số chuẩn, chi phí so với retrain, tiêu chí P1-P3 (mục 4-7b). Chỉ cần CPU."""
+"""v3: đánh giá ở ngân sách bước cố định (các mốc theo T*), chỉ số chuẩn, chi phí so với retrain, tiêu chí P1-P4 (mục 4-7b).
+Chỉ cần CPU.
+
+Mọi chiến lược trong cùng (dataset, phương pháp) chạy đúng cùng số bước; mốc chính là 1.0 T*, bốn mốc còn lại là phụ.
+So sánh theo hiệu số GHÉP CẶP theo seed (seed unlearn i của S ghép với seed i của ALL, conf_O, RAND_S), bootstrap theo mẫu F_test
+và theo seed.
+"""
 import json
 import os
 
@@ -6,11 +12,20 @@ import numpy as np
 import pandas as pd
 
 from . import config as C
-from .metrics_v3 import activation_distance, js_divergence, leak_overforget, membership_auc, mia_efficacy
+from .metrics_v3 import (activation_distance, js_divergence, leak_overforget, membership_auc, mia_efficacy,
+                         mia_nonmember_flags)
+from .schedule_v3 import frac_key
 from .scores import kl_full, log_softmax
 from .select_v3 import family_of, load_selection, seed_of, strategy_ids
 
 METHODS = C.V3_METHODS
+MAIN_KEY = frac_key(C.V3_MAIN_MILESTONE)
+KEYS = [frac_key(f) for f in C.V3_MILESTONES]
+ARRAY_KEYS = ("kl_ps", "ua_ps", "mia_ps", "step", "seeds", "cfg")
+
+
+def all_sids(extras=False):
+    return sum(strategy_ids(extras), [])
 
 
 def cell_dir(root, exp, method):
@@ -70,11 +85,19 @@ class ExpData:
         self.R_ref = None
         none = np.zeros(len(t), bool)
         self.R_ref = self.metrics(self.R, self.mia_test["R"], self.mia_ret["R"], self.ta["R"], self.ra["R"], none, ref=None)[0]
+        self.ua_ps_R, self.mia_ps_R = self.per_sample(self.R, self.mia_test["R"], self.mia_ret["R"])
         self.ref_metrics = {}
         for k in names:
             self.ref_metrics[k] = self.metrics(self.logits[k], self.mia_test[k], self.mia_ret[k], self.ta[k], self.ra[k], none)[0]
 
     # ------------------------------------------------------------------
+    def per_sample(self, U, mia_t, mia_r):
+        """UA (1 - đúng) và cờ MIA 'không thuộc train' của từng mẫu F_test (để bootstrap Avg Gap theo mẫu)."""
+        t = self.test
+        ua = 1.0 - _acc(U[t], self.y[t])
+        mia = mia_nonmember_flags(mia_r, mia_t, U[t]).astype(float)
+        return ua, mia
+
     def metrics(self, U, mia_t, mia_r, ta, ra, sel, ref="R"):
         """Chỉ số của một model/checkpoint trên TOÀN BỘ F_test (và tách selected/unselected/need/noneed)."""
         t = self.test
@@ -110,18 +133,45 @@ class ExpData:
         return membership_auc(fl[~mask & self.test], lt)
 
 
-def at_delta(run, ex, delta, sel):
-    """Checkpoint đầu tiên mà TA giảm >= delta điểm phần trăm; None nếu chưa đạt (không ngoại suy)."""
-    drop = (run["test_acc"][0] - run["test_acc"]) * 100
-    idx = np.where(drop >= delta - 1e-9)[0]
-    idx = idx[idx > 0]
-    if len(idx) == 0:
+# ============================================================================
+# Mốc đánh giá
+# ============================================================================
+def run_milestones(run):
+    """{khoá mốc: số bước} ghi trong log.json của run (mục 5); rỗng nếu run cũ không có."""
+    return {k: int(v) for k, v in run["log"].get("milestones", {}).items()}
+
+
+def ckpt_index(run, key):
+    """Chỉ số checkpoint của mốc `key`; None nếu run dừng trước mốc (NaN) hoặc không có mốc. Không ngoại suy."""
+    ms = run_milestones(run)
+    if key not in ms:
         return None
-    c = int(idx[0])
+    w = np.where(np.asarray(run["steps"]) == ms[key])[0]
+    return int(w[0]) if len(w) else None
+
+
+def tune_drop(run):
+    """TA drop (điểm phần trăm) theo từng checkpoint, đo trên tune_test_idx (2,000 mẫu, không phải test báo cáo).
+    Nếu run không có TA trên tune_test thì dùng TA báo cáo (ghi chú trong báo cáo)."""
+    a = run.get("tune_test_acc")
+    if a is None or np.isnan(np.asarray(a, float)).any():
+        a = run["test_acc"]
+    a = np.asarray(a, float)
+    return (a[0] - a) * 100
+
+
+def at_milestone(run, ex, key, sel):
+    """Chỉ số ở mốc `key` (ví dụ '1.0'); None nếu run chưa tới mốc."""
+    c = ckpt_index(run, key)
+    if c is None:
+        return None
     U = run["logits_F"][c].astype(np.float64)
     mt, mr = run["logits_mia_test"][c].astype(np.float64), run["logits_mia_retain"][c].astype(np.float64)
     m, kl_ps = ex.metrics(U, mt, mr, float(run["test_acc"][c]), float(run["retain_acc"][c]), sel)
-    m.update(step=int(run["steps"][c]), kl_ps=kl_ps, test_drop=float(drop[c]),
+    ua_ps, mia_ps = ex.per_sample(U, mt, mr)
+    dr = tune_drop(run)
+    m.update(step=int(run["steps"][c]), kl_ps=kl_ps, ua_ps=ua_ps, mia_ps=mia_ps,
+             test_drop=float((run["test_acc"][0] - run["test_acc"][c]) * 100), ta_drop_tune=float(dr[c]),
              retain_drop=float((run["retain_acc"][0] - run["retain_acc"][c]) * 100),
              t_unlearn=float(run["train_seconds_cum"][c]), auroc_unsel=ex.auroc_membership(U, mt, sel))
     return m
@@ -131,7 +181,7 @@ def t_select(sid, ex):
     """(một seed, ba seed) thời gian chọn, giây. ALL/RAND = 0; ORACLE = None (không có chi phí hợp lệ)."""
     tm = ex.timing
     fam = family_of(sid)
-    if fam == "ALL" or fam.startswith("RAND_"):
+    if fam.startswith("ALL") or fam.startswith("RAND_"):
         return 0.0, 0.0
     if fam == "ORACLE":
         return None, None
@@ -139,7 +189,7 @@ def t_select(sid, ex):
         return tm["infer_O"], tm["infer_O"]
     k = sid.rsplit("_k", 1)[1]
     t_rs = {int(a): b for a, b in tm["train_rs"].items()}
-    extra_o = tm["infer_O"] if fam == "s_hybrid" else 0.0
+    extra_o = tm["infer_O"] if fam.startswith("s_hybrid") else 0.0
     one = t_rs[int(k)] + tm["infer_Rs"] + extra_o
     three = sum(t_rs.values()) + len(t_rs) * tm["infer_Rs"] + extra_o
     return one, three
@@ -148,7 +198,7 @@ def t_select(sid, ex):
 def invalid_runs(root, exp, method, extras=False):
     """(số run NaN hoặc 0 checkpoint, số run đã xong) của một ô; ghi `INVALID (n/N run NaN)` ở summary."""
     n_bad = n = 0
-    for sid in sum(strategy_ids(extras), []):
+    for sid in all_sids(extras):
         p = os.path.join(run_path(root, exp, method, sid), "log.json")
         if run_done(root, exp, method, sid) and os.path.exists(p):
             lg = json.load(open(p))
@@ -157,27 +207,80 @@ def invalid_runs(root, exp, method, extras=False):
     return n_bad, n
 
 
-def family_stats(root, exp, method, fam, ex, delta, extras=False):
-    """Gộp các seed của một chiến lược ở checkpoint δ."""
-    sids = [s for s in sum(strategy_ids(extras), []) if family_of(s) == fam]
-    runs = [(s, load_run(root, exp, method, s)) for s in sids if run_done(root, exp, method, s)]
-    res = [(s, at_delta(r, ex, delta, ex.masks[s])) for s, r in runs]
-    ok = [(s, a) for s, a in res if a is not None]
-    out = dict(family=fam, n_total=len(sids), n_runs=len(runs), n_reached=len(ok), delta=delta)
+def _hp_cols(hp, method):
+    """Các cột cấu hình bắt buộc của runs.csv và report_table (mục 5)."""
+    return dict(lr=hp.get("lr"), momentum=hp.get("momentum"), wd=hp.get("weight_decay"), clip=hp.get("clip_norm"),
+                bn_mode=hp.get("bn_mode"),
+                ratio_or_alpha=hp.get("ratio") if method == "salun" else (hp.get("alpha") if method == "scrub" else float("nan")))
+
+
+def run_series(run, ex, sel):
+    """Chuỗi theo checkpoint của một run: bước, TA drop (tune_test), KL(R||U), Avg Gap, forget acc, OverForget_KL."""
+    n = len(run["steps"])
+    S = {k: np.full(n, np.nan) for k in ("kl", "avg_gap", "forget_acc", "over")}
+    for c in range(n):
+        m, _ = ex.metrics(run["logits_F"][c].astype(np.float64), run["logits_mia_test"][c].astype(np.float64),
+                          run["logits_mia_retain"][c].astype(np.float64), float(run["test_acc"][c]),
+                          float(run["retain_acc"][c]), sel)
+        for k in S:
+            S[k][c] = m[k]
+    S["step"] = np.asarray(run["steps"])
+    S["drop"] = tune_drop(run)
+    return S
+
+
+def analyze_run(run, ex, sel):
+    """Mọi thứ cần từ một run, tính một lần: chỉ số ở 5 mốc, chuỗi theo checkpoint (đường cong, nội suy), log."""
+    return dict(log=run["log"], ms={key: at_milestone(run, ex, key, sel) for key in KEYS}, series=run_series(run, ex, sel))
+
+
+def analyze_cell(root, exp, method, ex, extras=False, fams=None):
+    """{sid: phân tích} cho các run đã xong của một ô (dataset, phương pháp); chỉ đọc mỗi run một lần."""
+    out = {}
+    for sid in all_sids(extras):
+        if fams is not None and family_of(sid) not in fams:
+            continue
+        r = load_run(root, exp, method, sid)
+        if r is None:
+            continue
+        out[sid] = analyze_run(r, ex, ex.masks[sid])
+        del r
+    return out
+
+
+def family_stats(an, fam, key, ex, method, extras=False):
+    """Gộp các seed của một chiến lược ở mốc `key` từ kết quả analyze_cell. Giữ mảng theo seed (K, nT) để so sánh ghép cặp."""
+    sids = [s for s in all_sids(extras) if family_of(s) == fam]
+    runs = [(s, an[s]) for s in sids if s in an]
+    ok = [(s, r, r["ms"][key]) for s, r in runs if r["ms"].get(key) is not None]
+    out = dict(family=fam, n_total=len(sids), n_runs=len(runs), n_reached=len(ok), milestone=key)
     if not ok:
         return out
-    out["kl_ps"] = np.mean([a["kl_ps"] for _, a in ok], axis=0)
-    seed_kl = [a["kl"] for _, a in ok]
+    ok.sort(key=lambda x: seed_of(x[0]))
+    out["seeds"] = [seed_of(s) for s, _, _ in ok]
+    for name in ("kl_ps", "ua_ps", "mia_ps"):
+        out[name] = np.stack([a[name] for _, _, a in ok])
+    out["gap_ra_seeds"] = np.array([a["gap_ra"] for _, _, a in ok])
+    out["gap_ta_seeds"] = np.array([a["gap_ta"] for _, _, a in ok])
+    seed_kl = [a["kl"] for _, _, a in ok]
     out["kl_min"], out["kl_max"] = min(seed_kl), max(seed_kl)
-    for k in [k for k in ok[0][1] if k not in ("kl_ps", "step")]:
-        v = np.array([a[k] for _, a in ok], float)
+    for k in [k for k in ok[0][2] if k not in ARRAY_KEYS]:
+        v = np.array([a[k] for _, _, a in ok], float)
         out[k] = float(np.nanmean(v)) if not np.all(np.isnan(v)) else float("nan")
-    refs = [ex.auroc_membership(ex.logits["R"], ex.mia_test["R"], ex.masks[s]) for s, _ in ok]
+        out[k + "_std"] = float(np.nanstd(v)) if not np.all(np.isnan(v)) else float("nan")
+    refs = [ex.auroc_membership(ex.logits["R"], ex.mia_test["R"], ex.masks[s]) for s, _, _ in ok]
     out["auroc_unsel_R"] = float(np.nanmean(refs)) if not np.all(np.isnan(refs)) else float("nan")
-    out["n_sel_test"] = float(np.mean([(ex.masks[s] & ex.test).sum() for s, _ in ok]))
+    out["n_sel_test"] = float(np.mean([(ex.masks[s] & ex.test).sum() for s, _, _ in ok]))
+    lg0 = ok[0][1]["log"]
+    cfg = dict(seed_rs=",".join(str(seed_of(s)) for s, _, _ in ok) if fam.startswith(("s_", "RAND_")) else "",
+               seed_unlearn=",".join(str(seed_of(s)) for s, _, _ in ok), t_star=lg0.get("t_star"), steps=int(ok[0][2]["step"]),
+               ta_drop_tune=float(np.mean([a["ta_drop_tune"] for _, _, a in ok])),
+               stop_reason=",".join(sorted({r["log"].get("stop_reason", "") for _, r, _ in ok})))
+    cfg.update(_hp_cols(lg0.get("hp", {}), method))
+    out["cfg"] = cfg
     t_re = ex.timing["train_R"]
     tot1, tot3, sel1, sel3, unl = [], [], [], [], []
-    for s, a in ok:
+    for s, _, a in ok:
         a1, a3 = t_select(s, ex)
         if a1 is None:
             continue
@@ -195,77 +298,144 @@ def family_stats(root, exp, method, fam, ex, delta, extras=False):
     return out
 
 
+# ============================================================================
+# Bootstrap theo mẫu F_test và theo seed, ghép cặp
+# ============================================================================
+class Boot:
+    """2000 lần lấy mẫu lại theo mẫu F_test (chung cho mọi so sánh) và theo seed (chung cho mọi so sánh cùng số seed).
+    Dòng 0 là dữ liệu gốc (không lấy mẫu lại)."""
+
+    def __init__(self, n, B, seed=C.BOOT_SEED):
+        rng = np.random.default_rng(seed)
+        self.n, self.B, self.seed = n, B, seed
+        self.idx = np.vstack([np.arange(n), rng.integers(0, n, size=(B, n))])
+        self._seeds = {}
+
+    def seeds(self, K):
+        if K not in self._seeds:
+            rng = np.random.default_rng(self.seed + 7919 * K)
+            self._seeds[K] = np.vstack([np.arange(K), rng.integers(0, K, size=(self.B, K))])
+        return self._seeds[K]
+
+
 def boot_idx(n, B, seed=C.BOOT_SEED):
-    rng = np.random.default_rng(seed)
-    return np.vstack([np.arange(n), rng.integers(0, n, size=(B, n))])
+    return Boot(n, B, seed)
 
 
-def boot_diff(a, b, idx):
-    """Hiệu số trung bình (a - b) ghép cặp theo mẫu; (điểm, cận dưới, cận trên)."""
-    d = (a[idx] - b[idx]).mean(1)
+def _ci(d):
     lo, hi = np.percentile(d[1:], C.CI)
     return float(d[0]), float(lo), float(hi)
 
 
-def cell_gate(root, exp, method, ex=None):
-    """ORACLE không được kém RAND (KL(R||U) ở δ chính). -> (ok, thông điệp). Chỉ gắn cờ, không dừng."""
+def boot_series(a, boot):
+    """Trung bình theo mẫu rồi theo seed của một mảng (K, n) ở từng lần lấy mẫu lại -> (B + 1,)."""
+    a = np.atleast_2d(np.asarray(a, float))
+    K = a.shape[0]
+    sidx = boot.seeds(K)
+    per = a[:, boot.idx].mean(2)                                 # (K, B + 1)
+    return per[sidx.T, np.arange(per.shape[1])[None, :]].mean(0)
+
+
+def boot_diff(a, b, boot):
+    """Hiệu số trung bình (a - b) ghép cặp theo mẫu và theo seed; (điểm, cận dưới, cận trên). a, b: (K, n) hoặc (n,)."""
+    return _ci(boot_series(np.atleast_2d(a) - np.atleast_2d(b), boot))
+
+
+def _pick(st, seeds, names):
+    ix = [st["seeds"].index(s) for s in seeds]
+    return {n: st[n][ix] for n in names}
+
+
+def _common(a, b):
+    return sorted(set(a["seeds"]) & set(b["seeds"]))
+
+
+def gap_series(sub, ex, boot):
+    """Avg Gap (trung bình 4 khoảng cách tới R, mỗi seed rồi trung bình qua seed) ở từng lần lấy mẫu lại -> (B + 1,).
+    UA và MIA tính lại trên mẫu F_test được chọn lại (cả của U lẫn của R); RA, TA không phụ thuộc mẫu F_test."""
+    K = sub["ua_ps"].shape[0]
+    idx, sidx = boot.idx, boot.seeds(K)
+    ua = sub["ua_ps"][:, idx].mean(2)
+    mia = sub["mia_ps"][:, idx].mean(2)
+    uaR = ex.ua_ps_R[idx].mean(1)
+    miaR = ex.mia_ps_R[idx].mean(1)
+    gap = (np.abs(ua - uaR[None]) + np.abs(mia - miaR[None]) + sub["gap_ra_seeds"][:, None] + sub["gap_ta_seeds"][:, None]) / 4
+    return gap[sidx.T, np.arange(gap.shape[1])[None, :]].mean(0)
+
+
+def paired_diffs(a, b, ex, boot):
+    """(hiệu số KL, hiệu số Avg Gap) của a - b, ghép cặp theo seed chung; mỗi cái là (điểm, cận dưới, cận trên).
+    None nếu không có seed chung."""
+    common = _common(a, b)
+    if not common:
+        return None
+    A = _pick(a, common, ("kl_ps", "ua_ps", "mia_ps", "gap_ra_seeds", "gap_ta_seeds"))
+    B = _pick(b, common, ("kl_ps", "ua_ps", "mia_ps", "gap_ra_seeds", "gap_ta_seeds"))
+    return boot_diff(A["kl_ps"], B["kl_ps"], boot), _ci(gap_series(A, ex, boot) - gap_series(B, ex, boot))
+
+
+def cell_gate(root, exp, method, ex=None, extras=False, an=None):
+    """ORACLE không được kém RAND (KL(R||U) ở mốc chính 1.0 T*). -> (ok, thông điệp). Chỉ gắn cờ, không dừng."""
     ex = ex or ExpData(root, exp)
-    orc = family_stats(root, exp, method, "ORACLE", ex, C.V3_PRIMARY_DELTA)
-    rands = [family_stats(root, exp, method, f"RAND_{s}", ex, C.V3_PRIMARY_DELTA) for s in ("s_rs", "s_hybrid")]
+    fams = ("ORACLE", "RAND_s_rs", "RAND_s_hybrid")
+    an = an if an is not None else analyze_cell(root, exp, method, ex, extras, fams)
+    orc = family_stats(an, "ORACLE", MAIN_KEY, ex, method, extras)
+    rands = [family_stats(an, f"RAND_{s}", MAIN_KEY, ex, method, extras) for s in ("s_rs", "s_hybrid")]
     if "kl" not in orc or any("kl" not in r for r in rands):
-        return False, (f"[{exp}/{method}] ORACLE hoặc RAND chưa đạt độ giảm TA {C.V3_PRIMARY_DELTA} điểm: "
-                       "không so được ở cùng utility.")
+        return False, (f"[{exp}/{method}] ORACLE hoặc RAND chưa có run tới mốc {MAIN_KEY} T*: không so được.")
     r = float(np.mean([x["kl"] for x in rands]))
     ok = orc["kl"] <= r
-    return ok, (f"[{exp}/{method}] KL(R||U) ở δ={C.V3_PRIMARY_DELTA}: ORACLE {orc['kl']:.4f}, RAND (trung bình hai họ) "
+    return ok, (f"[{exp}/{method}] KL(R||U) ở {MAIN_KEY} T*: ORACLE {orc['kl']:.4f}, RAND (trung bình hai họ) "
                 f"{r:.4f} -> {'ORACLE không kém RAND' if ok else 'ORACLE KÉM RAND (cờ)'}")
 
 
 # ============================================================================
-# Tiêu chí P1-P3 và chi phí
+# Tiêu chí P1-P4 và chi phí (mốc chính 1.0 T*)
 # ============================================================================
-def cell_criteria(stats, ex, idx, p2_margin):
+def cell_criteria(stats, ex, boot):
+    """P1 (chính): S hơn ALL; P2: S hơn RAND cùng cỡ; P3: chi phí T_total/T_retrain <= 0.30; P4 (báo cáo): S hơn conf_O.
+    'Hơn' = KL(R||U) VÀ Avg Gap đều thấp hơn, cả hai hiệu số ghép cặp (theo seed và theo mẫu F_test) có cận trên của CI < 0."""
     out = dict(kl0=float(ex.kl0.mean()), floor=float(ex.floor.mean()), per_S={}, notes=[])
     gap = out["kl0"] - out["floor"]
     out["gap"] = gap
     if gap <= 0:
-        out["notes"].append("KL(R||O) không lớn hơn sàn nhiễu: P2 so với ALL không có biên (dùng biên 0)")
-    gap = max(gap, 0.0)
+        out["notes"].append("KL(R||O) không lớn hơn sàn nhiễu: không có khoảng cách để cải thiện")
     miss = [f for f in ("ALL", "ORACLE", "conf_O") if "kl_ps" not in stats.get(f, {})]
     for S in ("s_rs", "s_hybrid"):
         r = dict(S=S)
         miss_S = miss + [f for f in (S, f"RAND_{S}") if "kl_ps" not in stats.get(f, {})]
         if miss_S:
-            r.update(evaluable=False, passed=False, why=f"chưa đạt δ hoặc thiếu run: {sorted(set(miss_S))}")
+            r.update(evaluable=False, passed=False, why=f"chưa có run tới mốc {MAIN_KEY} T* hoặc thiếu run: {sorted(set(miss_S))}")
             out["per_S"][S] = r
             continue
-        s, rd, co, al, orc = (stats[k]["kl_ps"] for k in (S, f"RAND_{S}", "conf_O", "ALL", "ORACLE"))
-        r["d_rand"], r["d_conf"] = boot_diff(s, rd, idx), boot_diff(s, co, idx)
-        r["d_all"], r["d_oracle_rand"] = boot_diff(s, al, idx), boot_diff(orc, rd, idx)
-        s_gap, al_gap = stats[S].get("avg_gap", float("inf")), stats["ALL"].get("avg_gap", float("inf"))
-        rd_gap = stats[f"RAND_{S}"].get("avg_gap", float("inf"))
-        # P1 (chính): hơn ALL (KL và Avg Gap thấp hơn ALL, CI hiệu số KL không chứa 0)
-        r["p1"] = bool(r["d_all"][2] < 0 and s_gap < al_gap)
-        # P2: hơn RAND cùng cỡ (KL và Avg Gap thấp hơn RAND cùng cỡ, CI hiệu số KL không chứa 0)
-        r["p2"] = bool(r["d_rand"][2] < 0 and s_gap < rd_gap)
-        c = stats[S]
-        r["cost1"] = c.get("cost1_med", float("nan"))
-        r["cost3"] = c.get("cost3_med", float("nan"))
+        s, rd, co, al, orc = (stats[k] for k in (S, f"RAND_{S}", "conf_O", "ALL", "ORACLE"))
+        pr, pc, pa = (paired_diffs(s, o, ex, boot) for o in (rd, co, al))
+        po = paired_diffs(orc, rd, ex, boot)
+        if None in (pr, pc, pa, po):
+            r.update(evaluable=False, passed=False, why="không có seed chung giữa S và chiến lược so sánh")
+            out["per_S"][S] = r
+            continue
+        r["d_rand"], r["g_rand"] = pr
+        r["d_conf"], r["g_conf"] = pc
+        r["d_all"], r["g_all"] = pa
+        r["d_oracle_rand"] = po[0]
+        r["n_seeds"] = min(len(_common(s, o)) for o in (rd, co, al))
+        r["p1"] = bool(r["d_all"][2] < 0 and r["g_all"][2] < 0)
+        r["p2"] = bool(r["d_rand"][2] < 0 and r["g_rand"][2] < 0)
+        r["p4_better_than_conf"] = bool(r["d_conf"][2] < 0 and r["g_conf"][2] < 0)
+        r["cost1"] = s.get("cost1_med", float("nan"))
+        r["cost3"] = s.get("cost3_med", float("nan"))
         r["cost_ok"] = bool(r["cost1"] <= C.V3_COST_MAX) if not np.isnan(r["cost1"]) else False
-        # P3 (chi phí): T_total / T_retrain <= 0.30
         r["p3"] = bool(r["cost_ok"])
-        # P4 (báo cáo): so với conf_O
-        r["p4_better_than_conf"] = bool(r["d_conf"][2] < 0)
-        den = rd.mean() - orc.mean()
-        r["improve"] = float((rd.mean() - s.mean()) / den) if den > 0 else float("nan")
+        den = rd["kl"] - orc["kl"]
+        r["improve"] = float((rd["kl"] - s["kl"]) / den) if den > 0 else float("nan")
         r["evaluable"] = True
         r["passed"] = r["p1"] and r["p2"] and r["p3"]
         r["better_than_all"] = r["p1"]
         r["oracle_better_than_rand"] = bool(r["d_oracle_rand"][2] < 0)
         r["beneficial"] = r["passed"]
-        ca = stats["ALL"]
-        if "tunl_med" in c and "tunl_med" in ca:                   # T_select + T_unlearn(U) < T_unlearn(ALL)?
-            r["cheaper_than_all"] = bool(c["tsel1_med"] + c["tunl_med"] < ca["tunl_med"])
+        if "tunl_med" in s and "tunl_med" in al:                    # T_select + T_unlearn(U) < T_unlearn(ALL)?
+            r["cheaper_than_all"] = bool(s["tsel1_med"] + s["tunl_med"] < al["tunl_med"])
         out["per_S"][S] = r
     ev = [r for r in out["per_S"].values() if r["evaluable"]]
     out["evaluable"] = bool(ev)
@@ -277,49 +447,98 @@ def cell_criteria(stats, ex, idx, p2_margin):
 
 
 # ============================================================================
+# Phân tích phụ: nội suy tại TA drop = delta (đo trên tune_test_idx) và "tốt nhất trong các checkpoint có TA drop <= delta"
+# ============================================================================
+def interp_value(S, key, delta):
+    """Nội suy tuyến tính giá trị `key` tại TA drop = delta giữa hai checkpoint kề nhau; NaN nếu chưa tới delta (không ngoại suy)."""
+    d, v = S["drop"], S[key]
+    c = next((i for i in range(1, len(d)) if d[i] >= delta - 1e-9), None)
+    if c is None:
+        return float("nan")
+    x0, x1 = d[c - 1], d[c]
+    w = 1.0 if x1 <= x0 else min(max((delta - x0) / (x1 - x0), 0.0), 1.0)
+    return float(v[c - 1] + w * (v[c] - v[c - 1]))
+
+
+def best_le(S, key, delta):
+    """Giá trị nhỏ nhất của `key` trong các checkpoint có TA drop <= delta. Dùng R để chọn checkpoint (cận trên), áp dụng giống nhau cho mọi chiến lược."""
+    m = S["drop"] <= delta + 1e-9
+    return float(np.nanmin(S[key][m])) if m.any() else float("nan")
+
+
+def interp_rows(an, method, exp, fs, extras=False):
+    rows = []
+    fams = []
+    for s in all_sids(extras):
+        if family_of(s) not in fams:
+            fams.append(family_of(s))
+    for fam in fams:
+        runs = [an[s] for s in all_sids(extras) if family_of(s) == fam and s in an]
+        if not runs:
+            continue
+        for dl in C.V3_INTERP_DELTAS:
+            row = dict(forget_set=fs, dataset=exp, method=method, strategy=fam, delta=dl, n_runs=len(runs))
+            for k in ("kl", "avg_gap", "forget_acc", "over"):
+                v = np.array([interp_value(r["series"], k, dl) for r in runs])
+                row[f"{k}_interp"] = float(np.nanmean(v)) if not np.all(np.isnan(v)) else float("nan")
+            row["n_reached"] = int(sum(not np.isnan(interp_value(r["series"], "kl", dl)) for r in runs))
+            for k in ("kl", "avg_gap"):
+                v = np.array([best_le(r["series"], k, dl) for r in runs])
+                row[f"{k}_best_le"] = float(np.nanmean(v)) if not np.all(np.isnan(v)) else float("nan")
+            rows.append(row)
+    return rows
+
+
+# ============================================================================
 # Hình và bảng
 # ============================================================================
-def _curve(runs, ex):
-    X, Y = [], []
-    for _, r in runs:
-        X.append((r["test_acc"][0] - r["test_acc"]) * 100)
-        Y.append(np.array([kl_full(ex.R, r["logits_F"][c].astype(np.float64))[ex.test].mean()
-                           for c in range(len(r["steps"]))]))
-    n = max(len(x) for x in X)
-
-    def pad(a):
-        return np.pad(a, (0, n - len(a)), constant_values=np.nan)
-    return np.nanmean([pad(x) for x in X], 0), np.nanmean([pad(y) for y in Y], 0)
+CURVE_METRICS = (("kl", "KL(R || U) trung bình, F_test"), ("avg_gap", "Avg Gap tới R"),
+                 ("forget_acc", "forget acc (F_test)"), ("over", "OverForget_KL"))
 
 
-def make_figures(root, exps, fig_dir, extras=False):
+def make_figures(fig_dir, cells, extras=False):
+    """cells: {(exp, method): (ex, an)}. Mỗi (phương pháp, dataset) một hình: hàng trên theo số bước, hàng dưới theo TA drop
+    (tune_test); mỗi chiến lược một đường (trung bình 3 seed) kèm vùng min-max giữa seed; vạch đứng là các mốc theo T*."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     os.makedirs(fig_dir, exist_ok=True)
     fams = ["ALL", "ORACLE", "conf_O", "s_rs", "s_hybrid", "RAND_s_rs", "RAND_s_hybrid"]
-    for method in METHODS:
-        fig, axes = plt.subplots(1, len(exps), figsize=(6.2 * len(exps), 4.6), squeeze=False)
-        for ax, exp in zip(axes[0], exps):
-            ex = exps[exp]
-            for fam in fams:
-                runs = [(s, load_run(root, exp, method, s)) for s in sum(strategy_ids(extras), [])
-                        if family_of(s) == fam and run_done(root, exp, method, s)]
-                if not runs:
-                    continue
-                x, y = _curve(runs, ex)
-                ax.plot(x, y, marker=".", label=fam, ls="--" if fam.startswith("RAND") else "-")
-            ax.axhline(ex.floor.mean(), color="k", ls=":", lw=1, label="sàn nhiễu (R2)")
-            ax.axhline(ex.kl0.mean(), color="gray", ls=":", lw=1, label="U = O")
-            for dl in C.V3_DELTAS:
-                ax.axvline(dl, color="lightgray", lw=0.6)
-            ax.set_xlabel("độ giảm TA (điểm phần trăm)")
-            ax.set_ylabel("KL(R || U) trung bình, F_test")
-            ax.set_title(f"{method}, dataset {exp}")
-            ax.set_xlim(left=-0.2)
-            ax.legend(fontsize=6)
+    for (exp, method), (ex, an) in cells.items():
+        fig, axes = plt.subplots(2, len(CURVE_METRICS), figsize=(4.6 * len(CURVE_METRICS), 7.6), squeeze=False)
+        for fam in fams:
+            runs = [an[s]["series"] for s in all_sids(extras) if family_of(s) == fam and s in an]
+            if not runs:
+                continue
+            n = max(len(r["step"]) for r in runs)
+
+            def stack(key):
+                return np.stack([np.pad(np.asarray(r[key], float), (0, n - len(r[key])), constant_values=np.nan) for r in runs])
+            steps, drop = np.nanmean(stack("step"), 0), np.nanmean(stack("drop"), 0)
+            order = np.argsort(drop, kind="stable")
+            for j, (k, _) in enumerate(CURVE_METRICS):
+                Y = stack(k)
+                mean, lo, hi = np.nanmean(Y, 0), np.nanmin(Y, 0), np.nanmax(Y, 0)
+                ls = "--" if fam.startswith("RAND") else "-"
+                axes[0][j].plot(steps, mean, ls=ls, label=fam)
+                axes[0][j].fill_between(steps, lo, hi, alpha=0.12)
+                axes[1][j].plot(drop[order], mean[order], ls=ls, marker=".", ms=3, label=fam)
+                axes[1][j].fill_between(drop[order], lo[order], hi[order], alpha=0.12)
+        ms = next((r["log"].get("milestones") for r in an.values() if r["log"].get("milestones")), {})
+        for j, (k, lab) in enumerate(CURVE_METRICS):
+            for i in (0, 1):
+                ax = axes[i][j]
+                if k == "kl":
+                    ax.axhline(ex.floor.mean(), color="k", ls=":", lw=1, label="sàn nhiễu (R2)")
+                    ax.axhline(ex.kl0.mean(), color="gray", ls=":", lw=1, label="U = O")
+                ax.set_ylabel(lab, fontsize=8)
+                ax.set_xlabel("số bước" if i == 0 else "TA drop (tune_test, điểm %)", fontsize=8)
+                ax.set_title(f"{method}, dataset {exp}", fontsize=8)
+            for v in ms.values():
+                axes[0][j].axvline(v, color="lightgray", lw=0.6)
+            axes[0][j].legend(fontsize=5)
         fig.tight_layout()
-        fig.savefig(os.path.join(fig_dir, f"pareto_{method}.png"), dpi=120)
+        fig.savefig(os.path.join(fig_dir, f"curves_{method}_{exp}.png"), dpi=110)
         plt.close(fig)
 
 
@@ -327,8 +546,12 @@ def _f(x, nd=4):
     return "NaN" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:.{nd}f}"
 
 
-def _ci(t):
+def _ci_s(t):
     return f"{t[0]:.4f} [{t[1]:.4f}, {t[2]:.4f}]"
+
+
+def _pm(r, k, nd=4):
+    return f"{_f(r.get(k), nd)} ± {_f(r.get(k + '_std'), nd)}"
 
 
 def _cost(r, k):
@@ -338,6 +561,14 @@ def _cost(r, k):
 
 
 TABLE_COLS = ["ua", "ra", "ta", "mia", "avg_gap", "kl", "leak", "over", "js", "act_dist"]
+
+
+def flat_row(fs, exp, method, st):
+    """Một dòng của report_table_fs*.csv: chỉ số + các cột cấu hình bắt buộc (mục 5)."""
+    row = dict(forget_set=fs, dataset=exp, method=method, strategy=st["family"], milestone=st["milestone"])
+    row.update({k: v for k, v in st.items() if k not in ARRAY_KEYS and k not in ("family", "milestone")})
+    row.update(st.get("cfg", {}))
+    return row
 
 
 def cell_table_lines(results):
@@ -357,7 +588,7 @@ def cell_table_lines(results):
             if not r["evaluable"]:
                 return "chưa đánh giá được"
             return (f"P1 {'ok' if r['p1'] else 'no'}, P2 {'ok' if r['p2'] else 'no'}, P3 {'ok' if r['p3'] else 'no'}; "
-                    f"chi phí {_f(r['cost1'], 2)}")
+                    f"P4 {'ok' if r['p4_better_than_conf'] else 'no'}; chi phí {_f(r['cost1'], 2)}")
         notes = list(cr["notes"])
         if cr.get("evaluable") and cr["oracle_not_better"]:
             notes.append("(c) ORACLE không hơn RAND")
@@ -371,7 +602,7 @@ def cell_table_lines(results):
     return L, n_pass, n_eval, n_inv
 
 
-def write_report_md(path, exps, results, rows, extras=False, title="Report v3: bảng đầy đủ"):
+def write_report_md(path, exps, results, rows, interp, extras=False, title="Report v3: bảng đầy đủ"):
     L = [f"# {title}\n"]
     for exp, ex in exps.items():
         L += [f"## Tham chiếu, dataset {exp}\n",
@@ -385,7 +616,7 @@ def write_report_md(path, exps, results, rows, extras=False, title="Report v3: b
         L += ["| S | θ | BA cal | BA test | |U| (cả F) | |U| trong F_test | TPR test | TNR test |", "|---|---|---|---|---|---|---|---|"]
         for sid in strategy_ids(extras)[0] + strategy_ids(extras)[1]:
             i = ex.sel_info.get(sid)
-            if i and "theta" in i:
+            if i and "theta" in i and not (family_of(sid) == "conf_O" and seed_of(sid) > 0):
                 L.append(f"| {sid} | {_f(i['theta'], 5)} | {_f(i['ba_cal'], 3)} | {_f(i['ba_test'], 3)} | {i['n_selected']} | "
                          f"{i['n_selected_test']} | {_f(i['tpr_test'], 3)} | {_f(i['tnr_test'], 3)} |")
         L.append("")
@@ -398,33 +629,59 @@ def write_report_md(path, exps, results, rows, extras=False, title="Report v3: b
             if not r["evaluable"]:
                 L.append(f"- {S}: {r['why']}")
                 continue
-            L.append(f"- {S}: diff vs RAND {_ci(r['d_rand'])}; vs conf_O {_ci(r['d_conf'])}; vs ALL {_ci(r['d_all'])}; "
-                     f"ORACLE - RAND {_ci(r['d_oracle_rand'])}; cải thiện (P3) {_f(r['improve'], 3)}; "
+            L.append(f"- {S} (hiệu số ghép cặp theo seed, KL | Avg Gap; điểm [CI 95%]): vs ALL {_ci_s(r['d_all'])} | {_ci_s(r['g_all'])}; "
+                     f"vs RAND {_ci_s(r['d_rand'])} | {_ci_s(r['g_rand'])}; vs conf_O {_ci_s(r['d_conf'])} | {_ci_s(r['g_conf'])}; "
+                     f"ORACLE - RAND (KL) {_ci_s(r['d_oracle_rand'])}; cải thiện (phụ) {_f(r['improve'], 3)}; "
                      f"chi phí 1 seed {_f(r['cost1'], 3)}, 3 seed {_f(r['cost3'], 3)}; "
                      f"T_select + T_unlearn(U) < T_unlearn(ALL): {r.get('cheaper_than_all', 'n/a')}")
         L.append("")
-        for dl in C.V3_DELTAS:
-            L += [f"### δ = {dl} điểm{' (chính)' if dl == C.V3_PRIMARY_DELTA else ' (phụ)'}\n",
-                  "| chiến lược | seed đạt | " + " | ".join(head) + " | KL [seed min, max] | UA need | UA noneed | UA selected | "
-                  "UA unselected | giảm retain | AUROC unsel (U / R) | T_select/T_retrain (1 seed) | T_unlearn/T_retrain | "
-                  "T_total/T_retrain 1 seed [min, max] | T_total/T_retrain 3 seed |",
-                  "|---|---|" + "---|" * (len(TABLE_COLS) + 12)]
-            for r in [x for x in rows if x["exp"] == exp and x["method"] == method and x["delta"] == dl]:
+        for key in [MAIN_KEY] + [k for k in KEYS if k != MAIN_KEY]:
+            L += [f"### mốc {key} T*{' (chính)' if key == MAIN_KEY else ' (phụ)'}\n",
+                  "| chiến lược | seed đạt | bước | " + " | ".join(head) + " | KL ± std [seed min, max] | Avg Gap ± std | UA need | UA noneed | "
+                  "UA selected | UA unselected | giảm retain | TA drop (tune) | AUROC unsel (U / R) | T_select/T_retrain (1 seed) | "
+                  "T_unlearn/T_retrain | T_total/T_retrain 1 seed [min, max] | T_total/T_retrain 3 seed |",
+                  "|---|---|---|" + "---|" * (len(TABLE_COLS) + 14)]
+            for r in [x for x in rows if x["dataset"] == exp and x["method"] == method and x["milestone"] == key]:
                 if r["n_reached"] == 0:
-                    L.append(f"| {r['family']} | 0/{r['n_runs']} | not_reached |" + " |" * (len(TABLE_COLS) + 12))
+                    L.append(f"| {r['strategy']} | 0/{r['n_runs']} | | not_reached |" + " |" * (len(TABLE_COLS) + 13))
                     continue
-                L.append(f"| {r['family']} | {r['n_reached']}/{r['n_total']} | " + " | ".join(_f(r.get(c), 4) for c in TABLE_COLS) +
-                         f" | [{_f(r['kl_min'])}, {_f(r['kl_max'])}] | {_f(r.get('ua_need'))} | {_f(r.get('ua_noneed'))} | "
-                         f"{_f(r.get('ua_selected'))} | {_f(r.get('ua_unselected'))} | {_f(r.get('retain_drop'), 2)} | "
+                L.append(f"| {r['strategy']} | {r['n_reached']}/{r['n_total']} | {r.get('steps', '')} | " +
+                         " | ".join(_f(r.get(c), 4) for c in TABLE_COLS) +
+                         f" | {_pm(r, 'kl')} [{_f(r['kl_min'])}, {_f(r['kl_max'])}] | {_pm(r, 'avg_gap')} | {_f(r.get('ua_need'))} | "
+                         f"{_f(r.get('ua_noneed'))} | {_f(r.get('ua_selected'))} | {_f(r.get('ua_unselected'))} | "
+                         f"{_f(r.get('retain_drop'), 2)} | {_f(r.get('ta_drop_tune'), 2)} | "
                          f"{_f(r.get('auroc_unsel'), 3)} / {_f(r.get('auroc_unsel_R'), 3)} | {_f(r.get('tsel1_med'), 3)} | "
                          f"{_f(r.get('tunl_med'), 3)} | {_cost(r, 'cost1')} | {_f(r.get('cost3_med'), 3)} |")
+            L.append("")
+        ep = [x for x in rows if x["dataset"] == exp and x["method"] == method and x["milestone"] == MAIN_KEY
+              and x["strategy"] in ("ALL", "ALL_ep", "s_rs", "s_hybrid") and x["n_reached"] > 0]
+        if any(x["strategy"] == "ALL_ep" for x in ep):
+            L += [f"### biến thể cùng số epoch trên forget set (mốc {MAIN_KEY} T*, chỉ báo cáo ở mốc này)\n",
+                  "ALL_ep: ALL chạy số bước nhân với |F| / |U(s_hybrid)| để mỗi mẫu forget được thấy số lần như ở tập đã chọn "
+                  "(cùng batch size). Tách hiệu ứng 'ALL thấy mỗi mẫu ít lần hơn' khỏi hiệu ứng chọn mẫu.\n",
+                  "| chiến lược | bước | KL ± std | Avg Gap ± std | UA | TA | RA |", "|---|---|---|---|---|---|---|"]
+            for x in ep:
+                L.append(f"| {x['strategy']} | {x.get('steps', '')} | {_pm(x, 'kl')} | {_pm(x, 'avg_gap')} | {_f(x.get('ua'))} | "
+                         f"{_f(x.get('ta'))} | {_f(x.get('ra'))} |")
+            L.append("")
+        ir = [x for x in interp if x["dataset"] == exp and x["method"] == method]
+        if ir:
+            L += ["### phân tích phụ: cùng utility (TA drop đo trên tune_test_idx, không phải test báo cáo)\n",
+                  "Nội suy tuyến tính tại TA drop = δ (NaN nếu chưa tới δ, không ngoại suy). 'best ≤ δ' là cận trên: lấy checkpoint tốt "
+                  "nhất trong các checkpoint có TA drop ≤ δ, dùng R để chọn, áp dụng giống nhau cho mọi chiến lược.\n",
+                  "| chiến lược | δ | seed tới δ | KL (nội suy) | Avg Gap (nội suy) | forget acc | OverForget_KL | KL best ≤ δ | Avg Gap best ≤ δ |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+            for x in ir:
+                L.append(f"| {x['strategy']} | {x['delta']} | {x['n_reached']}/{x['n_runs']} | {_f(x['kl_interp'])} | "
+                         f"{_f(x['avg_gap_interp'])} | {_f(x['forget_acc_interp'])} | {_f(x['over_interp'])} | "
+                         f"{_f(x['kl_best_le'])} | {_f(x['avg_gap_best_le'])} |")
             L.append("")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(L) + "\n")
 
 
 def optuna_section(out):
-    """Mục Optuna của summary.md: kết quả từng phương pháp, độ lệch seed, thời gian (không tính vào T_total)."""
+    """Mục Optuna của summary.md: kết quả từng phương pháp, độ lệch seed, T*, thời gian (không tính vào T_total)."""
     L = []
     for m in METHODS:
         p = os.path.join(out, f"tune_result_{m}.json")
@@ -437,9 +694,10 @@ def optuna_section(out):
             continue
         sd = f", độ lệch giữa 3 seed của bộ được chọn {r['value_std']:.4f} (trung bình {r['value_mean']:.4f}, "\
              f"seed: {', '.join(f'{v:.4f}' for v in r['seed_values'])})" if "value_std" in r else ""
+        ts = f"; T* = {r['t_star']} (best_step 3 seed: {r.get('best_steps')})" if "t_star" in r else ""
         L.append(f"- {m}: **{r['status'].upper()}**; {r['n_trials']} trial hoàn thành hoặc prune (tối đa {C.V3_OPTUNA[m]['n']}), "
                  f"tỉ lệ NaN {r['nan_frac']:.2f}; Avg Gap của O = {r.get('avg_gap_O', float('nan')):.4f}, bộ chọn giảm {r.get('gain_ratio', 0.0) * 100:.1f}%"
-                 f"{sd}; thời gian Optuna {r['spent_optuna'] / 60:.1f} phút + chạy lại top-5 x 3 seed {r.get('rerun_seconds', 0.0) / 60:.1f} phút "
+                 f"{sd}{ts}; thời gian Optuna {r['spent_optuna'] / 60:.1f} phút + chạy lại top-5 x 3 seed {r.get('rerun_seconds', 0.0) / 60:.1f} phút "
                  f"(chi phí của thí nghiệm, không tính vào T_total/T_retrain)"
                  + (f"; sát biên {r['boundary']['hits']}, đã mở biên một lần" if r.get("boundary", {}).get("done") else "")
                  + (f"; LÝ DO THẤT BẠI: {'; '.join(r['failure_reasons'])}" if r.get("failure_reasons") else ""))
@@ -448,13 +706,16 @@ def optuna_section(out):
     return L
 
 
-def write_summary(out, per_fs, p2_margin, flags, extras=False):
+def write_summary(out, per_fs, flags, extras=False):
     """summary.md toàn cục: cờ, Optuna, kết luận theo ô và theo forget set, tổng hợp qua forget set."""
     S_ = ["# Summary v3: unlearn chọn lọc\n",
           "Chỉ số liệu đã chạy. Đánh giá chính trên toàn bộ F_test (250 mẫu); θ hiệu chuẩn trên F_cal. "
-          "So sánh ở cùng utility: checkpoint đầu tiên mà TA giảm >= δ điểm.\n",
-          f"- Biên P2 = {p2_margin:.2f}; δ chính = {C.V3_PRIMARY_DELTA} điểm; P3 >= {C.V3_P3_MIN}; yêu cầu >= {C.V3_CELLS_REQUIRED}/6 ô "
-          f"mỗi forget set; trần chi phí T_total/T_retrain <= {C.V3_COST_MAX}.",
+          "So sánh ở NGÂN SÁCH BƯỚC CỐ ĐỊNH: mọi chiến lược cùng (dataset, phương pháp) dùng cùng hparams, cùng batch size, cùng seed unlearn "
+          f"và chạy đúng cùng số bước T_max = {C.V3_TMAX_FACTOR} T*; không có điều kiện dừng nào theo TA hay retain.\n",
+          f"- Mốc chính {MAIN_KEY} T*; mốc phụ {', '.join(frac_key(f) for f in C.V3_MILESTONES if frac_key(f) != MAIN_KEY)} T*. "
+          f"Yêu cầu >= {C.V3_CELLS_REQUIRED}/6 ô mỗi forget set; trần chi phí T_total/T_retrain <= {C.V3_COST_MAX}.",
+          "- Mọi chiến lược chạy 3 seed unlearn (cả ALL, ORACLE, conf_O); seed unlearn i ghép với seed R_s i; bootstrap 2000 lần theo mẫu "
+          "F_test và theo seed.",
           "- Mẫu F không thuộc tập unlearn không tham gia (không là forget, không là retain).\n",
           "## Cờ (chỉ gắn cờ, không dừng)\n"]
     S_ += [f"- {f}" for f in flags] if flags else ["- không có cờ"]
@@ -467,28 +728,28 @@ def write_summary(out, per_fs, p2_margin, flags, extras=False):
         done_all = len(d["results"]) == 6 and n_eval == 6
         verdict = ("**Đạt tổng thể (a)**." if done_all and n_pass >= C.V3_CELLS_REQUIRED else
                    "**Không đạt tổng thể.**" if done_all else "Chưa đủ 6 ô hợp lệ để kết luận tổng thể; không loại ô nào.")
-        S_ += [f"## Forget set {fs}: kết luận theo ô (δ chính)\n"] + lines + \
+        S_ += [f"## Forget set {fs}: kết luận theo ô (mốc chính {MAIN_KEY} T*)\n"] + lines + \
               [f"\nSố ô đạt P1-P3: {n_pass}/6 (đánh giá được: {n_eval}/6, INVALID: {n_inv}). {verdict}\n"]
         agg[fs] = (n_pass, n_eval, n_inv)
         for (exp, method), cr in d["results"].items():
-            for r in [x for x in d["rows"] if x["exp"] == exp and x["method"] == method and x["delta"] == C.V3_PRIMARY_DELTA
+            for r in [x for x in d["rows"] if x["dataset"] == exp and x["method"] == method and x["milestone"] == MAIN_KEY
                       and x["n_reached"] > 0]:
-                agg.setdefault(("kl", exp, method, r["family"]), []).append(r["kl"])
+                agg.setdefault(("kl", exp, method, r["strategy"]), []).append(r["kl"])
     if len(per_fs) > 1:
         S_ += ["## Tổng hợp qua forget set\n", "| forget set | ô đạt P1-P3 | đánh giá được | INVALID |", "|---|---|---|---|"]
         S_ += [f"| {fs} | {agg[fs][0]}/6 | {agg[fs][1]}/6 | {agg[fs][2]} |" for fs in per_fs]
-        S_ += ["", "KL(R||U) ở δ chính, trung bình ± độ lệch chuẩn qua forget set (số forget set có dữ liệu trong ngoặc):\n",
+        S_ += ["", "KL(R||U) ở mốc chính, trung bình ± độ lệch chuẩn qua forget set (số forget set có dữ liệu trong ngoặc):\n",
                "| ô | họ chiến lược | KL(R||U) |", "|---|---|---|"]
         for k, v in agg.items():
             if isinstance(k, tuple):
                 S_.append(f"| {k[1]}/{k[2]} | {k[3]} | {np.mean(v):.4f} ± {np.std(v):.4f} ({len(v)}) |")
         S_.append("")
     S_.append("Cell đạt nếu tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3. "
-              "P1 (chính): KL(R||U) và Avg Gap thấp hơn ALL, CI hiệu số KL (ghép cặp) không chứa 0. "
-              "P2: KL(R||U) và Avg Gap thấp hơn RAND cùng cỡ, CI hiệu số KL không chứa 0. "
+              "'Hơn' nghĩa là KL(R||U) VÀ Avg Gap đều thấp hơn, với cả hai hiệu số ghép cặp (theo seed và theo mẫu F_test) có khoảng tin cậy "
+              "không chứa 0. P1 (chính): hơn ALL, ở cùng số bước (mốc 1.0 T*). P2: hơn RAND cùng cỡ. "
               "P3 (chi phí): T_total / T_retrain <= 0.30 (xét theo T_select một seed R_s, cách dùng thực tế; cột ba seed nằm trong `report_fs*.md`). "
-              "P4 (báo cáo): so với conf_O. Phụ: (KL_RAND - KL_S) / (KL_RAND - KL_ORACLE) >= 0.5. "
-              "Bốn kết cục: (a) đạt; (b) chọn lọc không hơn ALL ở cùng utility; (c) ORACLE không hơn RAND; (d) hơn ALL nhưng không hơn conf_O (P4). "
+              "P4 (báo cáo): hơn conf_O. Phụ: (KL_RAND - KL_S) / (KL_RAND - KL_ORACLE) >= 0.5. "
+              "Bốn kết cục: (a) đạt; (b) chọn lọc không hơn ALL ở cùng số bước; (c) ORACLE không hơn RAND; (d) hơn ALL nhưng không hơn conf_O (P4). "
               "Tiêu chí không đổi sau khi thấy số.\n")
     S_.append("**Hai cách đọc chi phí (không chọn cách đẹp hơn):** θ được hiệu chuẩn bằng R và R2 (cần retrain đầy đủ); chi phí đó KHÔNG nằm trong "
               "T_total vì là chi phí của thí nghiệm. Vì vậy T_total/T_retrain là chi phí của một quy trình cần một quy tắc chọn θ không cần R "
@@ -498,12 +759,14 @@ def write_summary(out, per_fs, p2_margin, flags, extras=False):
            "- Không phải xóa theo yêu cầu quyền riêng tư: mẫu không được chọn vẫn nằm trong dữ liệu đã train; \"không cần quên\" chỉ nghĩa là đầu ra "
            "của O gần R trên mẫu đó. MIA và AUROC membership là bước an toàn tối thiểu, không phải chứng nhận.",
            "- \"Cần quên\" định nghĩa bằng KL với ngưỡng 0.5 từ R và R2; θ hiệu chuẩn bằng chúng, ngoài thực tế không có.",
-           "- Siêu tham số tìm trên A, chiến lược ALL, một seed, theo Avg Gap tới R (có dùng R, như các benchmark), dùng lại cho B; có thể thiên về cấu hình hợp với ALL và không tối ưu cho B. Quy trình triển khai không có R nên không áp dụng cách tuning này.",
-           "- Nhiều forget set không phải nhiều model O độc lập hoàn toàn: cùng recipe, khác tập F và seed; một model O mỗi (forget set, dataset); "
-           "siêu tham số chọn trên ALL nên có thể bất lợi cho chiến lược khác.",
+           "- Siêu tham số và T* tìm trên A, chiến lược ALL, theo Avg Gap tới R (có dùng R, như các benchmark), dùng lại cho B; T* rút ra từ ALL nên mốc "
+           "chính có thể có lợi cho ALL (các mốc 0.75 và 1.5 T* kiểm tra điều đó). Quy trình triển khai không có R nên không áp dụng cách tuning này.",
+           "- Ở cùng số bước và cùng batch size, ALL (500 mẫu) thấy mỗi mẫu ít lần hơn tập đã chọn (khoảng 250 mẫu); đây là hiệu ứng thật của việc chọn "
+           "nên giữ ở so sánh chính; biến thể cùng số epoch (`--same-epoch`) tách hiệu ứng này.",
+           "- Nhiều forget set không phải nhiều model O độc lập hoàn toàn: cùng recipe, khác tập F và seed; một model O mỗi (forget set, dataset).",
            "- s_rs và s_hybrid được phát hiện sau khi xem kết quả v2; v3 là lần kiểm chứng đầu tiên trên unlearn thật.",
-           "- Mốc so sánh là checkpoint đầu tiên đạt δ (lịch checkpoint dày nên sai lệch nhỏ), không ngoại suy.",
-           "- TA tính trên test trừ 500 mẫu MIA-test (không giao nhau)."]
+           "- So sánh cùng utility chỉ là phân tích phụ (nội suy theo TA drop trên tune_test_idx), không phải so sánh chính.",
+           "- TA báo cáo tính trên ta_idx (không giao với MIA-test và tune_test)."]
     with open(os.path.join(out, "summary.md"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(S_) + "\n")
     return invalid_any
@@ -523,13 +786,14 @@ def write_timing_csv(out, per_fs, extras=False):
                 rows.append(dict(forget_set=fs, dataset=exp, method="infer", strategy=nm, seed=0, step=-1, seconds=tm[nm],
                                  gpu_name=tm["gpu"], commit=tm["commit"]))
             for method in METHODS:
-                for sid in sum(strategy_ids(extras), []):
-                    r = load_run(root, exp, method, sid)
-                    if r is None:
+                for sid in all_sids(extras):
+                    if not run_done(root, exp, method, sid):
                         continue
-                    for st, sec in zip(r["steps"], r["train_seconds_cum"]):
+                    z = np.load(os.path.join(run_path(root, exp, method, sid), "ckpts.npz"))
+                    lg = json.load(open(os.path.join(run_path(root, exp, method, sid), "log.json")))
+                    for st, sec in zip(z["steps"], z["train_seconds_cum"]):
                         rows.append(dict(forget_set=fs, dataset=exp, method=method, strategy=sid, seed=seed_of(sid), step=int(st),
-                                         seconds=float(sec), gpu_name=r["log"].get("gpu", ""), commit=r["log"]["commit"]))
+                                         seconds=float(sec), gpu_name=lg.get("gpu", ""), commit=lg["commit"]))
     hp = json.load(open(os.path.join(out, "hparams.json"))) if os.path.exists(os.path.join(out, "hparams.json")) else {}
     for m in METHODS:
         p = os.path.join(out, f"tune_result_{m}.json")
@@ -542,39 +806,64 @@ def write_timing_csv(out, per_fs, extras=False):
     pd.DataFrame(rows).to_csv(os.path.join(out, "timing.csv"), index=False)
 
 
+def write_runs_csv(out, per_fs, extras=False):
+    """runs.csv (mục 5): mỗi run một dòng với đủ cột cấu hình: dataset, phương pháp, chiến lược, seed R_s, seed unlearn, lr, momentum,
+    wd, clip, bn_mode, ratio hoặc alpha, T*, số bước, TA drop (tune_test, tại checkpoint cuối), stop_reason."""
+    rows = []
+    for fs, d in per_fs.items():
+        for exp in d["exps"]:
+            for method in METHODS:
+                for sid in all_sids(extras):
+                    if not run_done(d["root"], exp, method, sid):
+                        continue
+                    p = run_path(d["root"], exp, method, sid)
+                    lg = json.load(open(os.path.join(p, "log.json")))
+                    z = np.load(os.path.join(p, "ckpts.npz"))
+                    a = z["tune_test_acc"] if "tune_test_acc" in z.files else z["test_acc"]
+                    a = np.asarray(a, float)
+                    fam = family_of(sid)
+                    row = dict(forget_set=fs, dataset=exp, method=method, strategy=sid,
+                               seed_rs=seed_of(sid) if fam.startswith(("s_", "RAND_")) else "", seed_unlearn=seed_of(sid))
+                    row.update(_hp_cols(lg.get("hp", {}), method))
+                    row.update(t_star=lg.get("t_star"), n_steps=int(z["steps"][-1]), step_scale=lg.get("step_scale", 1.0),
+                               ta_drop_tune=float((a[0] - a[-1]) * 100), stop_reason=lg.get("stop_reason"),
+                               n_forget=lg.get("n_forget"), seconds=lg.get("seconds"))
+                    rows.append(row)
+    pd.DataFrame(rows).to_csv(os.path.join(out, "runs.csv"), index=False)
+
+
 def fs_root(out, fs):
     return os.path.join(out, f"fs{fs}")
 
 
-def run_evaluation_v3(out, datasets=("A", "B"), forget_sets=(0,), p2_margin=None, flags=None, extras=False, n_boot=None):
-    hp_path = os.path.join(out, "hparams.json")
-    if p2_margin is None:
-        p2_margin = json.load(open(hp_path)).get("p2_margin", C.V3_P2_MARGIN) if os.path.exists(hp_path) else C.V3_P2_MARGIN
+def run_evaluation_v3(out, datasets=("A", "B"), forget_sets=(0,), flags=None, extras=False, n_boot=None):
     per_fs, crit_all, flags = {}, [], list(flags or [])
     for fs in forget_sets:
         root = fs_root(out, fs)
-        exps, results, rows = {}, {}, []
+        exps, results, rows, interp, cells = {}, {}, [], [], {}
         for exp in datasets:
             if os.path.exists(os.path.join(root, exp, "reference.npz")) and os.path.exists(os.path.join(root, exp, "selection.npz")):
                 exps[exp] = ExpData(root, exp)
         for exp, ex in exps.items():
-            idx = boot_idx(ex.nT, n_boot or C.N_BOOT)
-            sids = sum(strategy_ids(extras), [])
+            boot = Boot(ex.nT, n_boot or C.N_BOOT)
             fams = []
-            for s in sids:
+            for s in all_sids(extras):
                 if family_of(s) not in fams:
                     fams.append(family_of(s))
             for method in METHODS:
-                if not any(run_done(root, exp, method, s) for s in sids):
+                if not any(run_done(root, exp, method, s) for s in all_sids(extras)):
                     continue
+                an = analyze_cell(root, exp, method, ex, extras)
+                cells[(exp, method)] = (ex, an)
                 stats = {}
-                for dl in C.V3_DELTAS:
+                for key in KEYS:
                     for fam in fams:
-                        st = family_stats(root, exp, method, fam, ex, dl, extras)
-                        rows.append(dict(forget_set=fs, exp=exp, method=method, **{k: v for k, v in st.items() if k != "kl_ps"}))
-                        if dl == C.V3_PRIMARY_DELTA:
+                        st = family_stats(an, fam, key, ex, method, extras)
+                        rows.append(flat_row(fs, exp, method, st))
+                        if key == MAIN_KEY:
                             stats[fam] = st
-                cr = cell_criteria(stats, ex, idx, p2_margin)
+                interp += interp_rows(an, method, exp, fs, extras)
+                cr = cell_criteria(stats, ex, boot)
                 cr["invalid"] = invalid_runs(root, exp, method, extras)
                 if cr["invalid"][0] > 0:                                   # INVALID: không tính ô đạt
                     cr["cell_pass"] = cr["cell_beneficial"] = False
@@ -583,28 +872,38 @@ def run_evaluation_v3(out, datasets=("A", "B"), forget_sets=(0,), p2_margin=None
         for (exp, method), cr in results.items():
             for S, r in cr["per_S"].items():
                 crit_all.append(dict(forget_set=fs, exp=exp, method=method, S=S, evaluable=r["evaluable"], p1=r.get("p1"),
-                                     p2=r.get("p2"), p3=r.get("p3"), passed=r["passed"] and cr["invalid"][0] == 0,
+                                     p2=r.get("p2"), p3=r.get("p3"), p4=r.get("p4_better_than_conf"),
+                                     passed=r["passed"] and cr["invalid"][0] == 0,
                                      improve=r.get("improve"), cost1=r.get("cost1"), cost3=r.get("cost3"),
                                      cost_ok=r.get("cost_ok"), beneficial=r.get("beneficial"),
-                                     invalid=cr["invalid"][0] > 0,
+                                     invalid=cr["invalid"][0] > 0, n_seeds=r.get("n_seeds"),
+                                     diff_all=r["d_all"][0] if "d_all" in r else None,
+                                     diff_all_hi=r["d_all"][2] if "d_all" in r else None,
+                                     gap_all=r["g_all"][0] if "g_all" in r else None,
+                                     gap_all_hi=r["g_all"][2] if "g_all" in r else None,
                                      diff_rand=r["d_rand"][0] if "d_rand" in r else None,
                                      diff_rand_hi=r["d_rand"][2] if "d_rand" in r else None,
+                                     gap_rand=r["g_rand"][0] if "g_rand" in r else None,
+                                     gap_rand_hi=r["g_rand"][2] if "g_rand" in r else None,
                                      diff_conf=r["d_conf"][0] if "d_conf" in r else None,
                                      diff_conf_hi=r["d_conf"][2] if "d_conf" in r else None,
-                                     diff_all=r["d_all"][0] if "d_all" in r else None))
+                                     gap_conf=r["g_conf"][0] if "g_conf" in r else None,
+                                     gap_conf_hi=r["g_conf"][2] if "g_conf" in r else None))
         first = next(iter(results), None)
         if first:
-            ok, msg = cell_gate(root, first[0], first[1], exps[first[0]])
+            ok, msg = cell_gate(root, first[0], first[1], exps[first[0]], extras, an=cells[first][1])
             if not ok:
                 flags.append(f"[fs{fs}] " + msg)
         per_fs[fs] = dict(root=root, exps=exps, results=results, rows=rows)
         pd.DataFrame(rows).to_csv(os.path.join(out, f"report_table_fs{fs}.csv"), index=False)
-        make_figures(root, exps, os.path.join(out, f"figures_fs{fs}"), extras)
-        write_report_md(os.path.join(out, f"report_fs{fs}.md"), exps, results, rows, extras,
+        pd.DataFrame(interp).to_csv(os.path.join(out, f"report_interp_fs{fs}.csv"), index=False)
+        make_figures(os.path.join(out, f"figures_fs{fs}"), cells, extras)
+        write_report_md(os.path.join(out, f"report_fs{fs}.md"), exps, results, rows, interp, extras,
                         title=f"Report v3 (forget set {fs}): bảng đầy đủ")
     pd.DataFrame(crit_all).to_csv(os.path.join(out, "criteria_v3.csv"), index=False)
     write_timing_csv(out, per_fs, extras)
-    invalid_any = write_summary(out, per_fs, p2_margin, flags, extras)
-    print(f"đã ghi summary.md, report_fs*.md, report_table_fs*.csv, criteria_v3.csv, timing.csv, figures_fs*/ "
-          f"({sum(len(d['results']) for d in per_fs.values())} ô có dữ liệu)")
+    write_runs_csv(out, per_fs, extras)
+    invalid_any = write_summary(out, per_fs, flags, extras)
+    print(f"đã ghi summary.md, report_fs*.md, report_table_fs*.csv, report_interp_fs*.csv, criteria_v3.csv, timing.csv, runs.csv, "
+          f"figures_fs*/ ({sum(len(d['results']) for d in per_fs.values())} ô có dữ liệu)")
     return dict(per_fs=per_fs, invalid=invalid_any)

@@ -88,12 +88,18 @@ def fit_logistic_1d(x, y, iters=100, l2=1e-3):
     return w, b, mu, sd
 
 
-def mia_efficacy(logits_retain, logits_test, logits_eval):
-    """MIA-efficacy kiểu SalUn: huấn luyện bộ phân loại logistic trên entropy để phân biệt mẫu retain (thành viên, 1)
-    với mẫu test (không thành viên, 0); trả tỉ lệ mẫu trong logits_eval bị phân loại là KHÔNG thuộc train."""
+def mia_nonmember_flags(logits_retain, logits_test, logits_eval):
+    """Từng mẫu của logits_eval: True nếu bộ phân loại membership (logistic trên entropy, huấn luyện để phân biệt retain = 1 với
+    test = 0) cho là KHÔNG thuộc train. Dùng để bootstrap MIA theo mẫu (mục 6, P1)."""
     xr, xt = entropy_np(logits_retain), entropy_np(logits_test)
     x = np.concatenate([xr, xt])
     y = np.concatenate([np.ones(len(xr)), np.zeros(len(xt))])
     w, b, mu, sd = fit_logistic_1d(x, y)
     p_member = 1 / (1 + np.exp(-(w * (entropy_np(logits_eval) - mu) / sd + b)))
-    return float((p_member < 0.5).mean())
+    return p_member < 0.5
+
+
+def mia_efficacy(logits_retain, logits_test, logits_eval):
+    """MIA-efficacy kiểu SalUn: huấn luyện bộ phân loại logistic trên entropy để phân biệt mẫu retain (thành viên, 1)
+    với mẫu test (không thành viên, 0); trả tỉ lệ mẫu trong logits_eval bị phân loại là KHÔNG thuộc train."""
+    return float(mia_nonmember_flags(logits_retain, logits_test, logits_eval).mean())

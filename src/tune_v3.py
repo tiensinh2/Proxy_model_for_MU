@@ -313,6 +313,24 @@ class Tuner:
                     nan=nan, stop=res["stop_reason"], curve=curve, seconds=time.perf_counter() - t0)
 
 
+def t_star_of(best_steps):
+    """T* của một phương pháp (mục 5) = trung vị của best_step trên các seed chạy lại ALL (A) của bộ hparams đã chọn."""
+    return int(np.median([int(x) for x in best_steps]))
+
+
+def derive_t_star(result):
+    """T* từ một tune_result_<method>.json đã có (cho hparams.json đã đóng băng trước khi có T*): lấy `t_star` nếu có,
+    nếu không thì tìm bộ được chọn trong `rerun_table` theo `hp` và lấy trung vị best_steps. None nếu không tìm được."""
+    if "t_star" in result:
+        return int(result["t_star"])
+    if "best_steps" in result:
+        return t_star_of(result["best_steps"])
+    for row in result.get("rerun_table", []):
+        if row.get("hp") == result.get("hp") and row.get("best_steps"):
+            return t_star_of(row["best_steps"])
+    return None
+
+
 def _finished(study):
     return [t for t in study.trials if t.state.is_finished()]
 
@@ -436,7 +454,9 @@ def tune_method(method, tuner, out, budget_left_fn, dev_trials=None):
     if valid:
         chosen = min(valid, key=lambda c: (c["mean"], float(np.mean(c["best_steps"]))))
         result.update(hp=chosen["hp"], best_value=chosen["trial_value"], value_mean=chosen["mean"],
-                       value_std=chosen["std"], seed_values=chosen["seed_values"], rerun_table=[
+                       value_std=chosen["std"], seed_values=chosen["seed_values"],
+                       best_steps=[int(x) for x in chosen["best_steps"]],
+                       t_star=t_star_of(chosen["best_steps"]), rerun_table=[
                            {k: v for k, v in c.items() if k != "curve"} for c in top])
         pd.DataFrame(chosen["curve"], columns=["step", "avg_gap", "test_drop", "kl_cal"]).to_csv(
             os.path.join(out, f"tune_curve_{method}.csv"), index=False)
@@ -450,6 +470,9 @@ def tune_method(method, tuner, out, budget_left_fn, dev_trials=None):
         reasons.append("không có bộ nào trong top-5 chạy đủ 3 seed mà không NaN")
     elif gain_ratio < C.V3_TUNE_MIN_GAIN_RATIO:
         reasons.append(f"bộ tốt nhất chỉ giảm Avg Gap {gain_ratio * 100:.1f}% so với O (< {C.V3_TUNE_MIN_GAIN_RATIO * 100:.0f}%)")
+    if valid and result.get("t_star", 0) <= 0:
+        reasons.append(f"T* = {result.get('t_star')} (trung vị best_step trên 3 seed chạy lại): không có checkpoint nào tốt hơn O, "
+                       "không có mốc để đánh giá (mục 5)")
     result["status"] = "failed" if reasons else "ok"
     result["failure_reasons"] = reasons
     json.dump(result, open(rpath, "w"), indent=1, default=float)
