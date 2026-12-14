@@ -1,9 +1,10 @@
-"""v3: tìm siêu tham số bằng Optuna (mục 3c). Chỉ chạy trên A, forget set 0, chiến lược ALL, seed 0.
+"""v3.1: tìm siêu tham số bằng Optuna KHÔNG dùng R (mục 3c). Chỉ chạy trên A, forget set 0, chiến lược ALL, seed 0.
 
-Tuning có dùng R (như các benchmark), chạy trên ALL ở A, seed 0, rồi đóng băng.
-Hàm mục tiêu (tối thiểu hóa) = min Avg Gap tới R (|ΔUA| trên F_cal, |ΔRA| trên tune_retain_idx, |ΔTA| trên tune_test_idx,
-|ΔMIA|) trên các checkpoint có TA giảm <= 5 điểm so với O (ràng buộc cứng).
-Trial NaN trả Avg Gap của O và gắn `nan = True`. Pruner chỉ cắt khi NaN hoặc TA giảm > 15 điểm.
+Hàm mục tiêu (tối thiểu hóa) tại mỗi checkpoint, chỉ dùng F_cal, tune_retain_idx, tune_test_idx:
+  J1 = |acc_U(F_cal; y_train) - acc_U(tune_test)|, J2 = |AUROC(-loss: F_cal vs tune_test) - 0.5|, J = (J1 + J2) / 2.
+Ràng buộc cứng: TA giảm <= 3 điểm (tune_test) và RA giảm <= 1 điểm (tune_retain) so với O. Giá trị trial = min J qua các checkpoint hợp lệ
+(điểm xuất phát U = O luôn hợp lệ). Trial NaN trả J của O và gắn `nan = True`. Pruner chỉ cắt khi NaN hoặc TA giảm > 15 điểm.
+R chỉ dùng để KIỂM CHỨNG sau cùng (KL(R||U), Avg Gap làm user_attr), không tham gia chọn.
 """
 import json
 import math
@@ -16,8 +17,8 @@ import warnings
 import numpy as np
 
 from . import config as C
-from .metrics_v3 import mia_efficacy
-from .scores import kl_full
+from .metrics_v3 import membership_auc, mia_efficacy
+from .scores import kl_full, log_softmax
 
 SPACE = dict(neggrad=dict(lr=(1e-6, 1e-3), clip_norm=(0.05, 5.0)),
              scrub=dict(lr=(1e-5, 1e-3), clip_norm=(0.5, 50.0)),
@@ -80,7 +81,7 @@ def sample_params(method, trial, bounds):
         p["gamma"] = trial.suggest_categorical("gamma", [0.5, 0.99])
         p["T"] = trial.suggest_categorical("T", [2.0, 4.0])
         p["clip_norm"] = trial.suggest_float("clip_norm", *b["clip_norm"], log=True)
-        p["max_iters"] = trial.suggest_categorical("max_iters", [100, 300, 600])
+        p["max_iters"] = trial.suggest_categorical("max_iters", [100, 300, 600, 1000])
     else:
         p["ratio"] = trial.suggest_categorical("ratio", [0.3, 0.5, 0.7])
         p["clip_norm"] = trial.suggest_float("clip_norm", *b["clip_norm"], log=True)
@@ -187,26 +188,15 @@ def run_diagnostics(ctx, out_dir):
 
 
 class Tuner:
-    """Dữ liệu và hàm đánh giá cho tuning theo Avg Gap tới R (|ΔUA| trên F_cal, |ΔRA| trên tune_retain_idx,
-    |ΔTA| trên tune_test_idx, |ΔMIA|)."""
+    """Dữ liệu và hàm đánh giá cho tuning theo J (không R). R chỉ nạp để ghi KL(R||U) và Avg Gap làm số kiểm chứng."""
 
     def __init__(self, ctx, out_dir, dev_steps=None):
         import torch
         from .unlearn import load_model
         self.ctx, self.dev_steps = ctx, dev_steps
         split, dev = ctx.split, ctx.device
-        p_ret = os.path.join(out_dir, "tune_retain_idx.npy")
-        p_test = os.path.join(out_dir, "tune_test_idx.npy")
-        if not os.path.exists(p_ret) or not os.path.exists(p_test):
-            retain_eval = np.load(os.path.join(ctx.dir, "retain_eval.npy"))
-            rest = np.setdiff1d(split.D_r_ids, retain_eval)
-            rng = np.random.default_rng(np.random.SeedSequence([C.SPLIT_SEED, 101]))
-            pick_ret = rng.choice(rest, size=C.V3_TUNE_RETAIN_N, replace=False)
-            np.save(p_ret, np.sort(pick_ret))
-            rng_t = np.random.default_rng(np.random.SeedSequence([C.SPLIT_SEED, 81]))
-            n_te = int(ctx.data.Xte.shape[0])
-            pick_test = rng_t.choice(n_te, size=C.V3_TUNE_TEST_N, replace=False)
-            np.save(p_test, np.sort(pick_test))
+        p_ret = os.path.join(ctx.dir, "tune_retain_idx.npy")           # do fixed_indices tạo (cố định theo split_seed)
+        p_test = os.path.join(ctx.dir, "tune_test_idx.npy")
 
         self.tune_retain_idx = np.load(p_ret)
         self.tune_test_idx = np.load(p_test)
@@ -216,8 +206,8 @@ class Tuner:
         self.test_ids_t = torch.as_tensor(self.tune_test_idx, device=dev)
         self.cal_ids_t = ctx.data.F_ids[torch.as_tensor(self.cal_pos, device=dev)]
 
-        # Nạp logits R trên F_cal làm reference
-        m_R = load_model(os.path.join(ctx.dir, "runs", "R", "model.pt"), dev)
+        # R chỉ để kiểm chứng (KL, Avg Gap), không tham gia chọn: đọc từ thư mục tiền xử lý
+        m_R = load_model(os.path.join(getattr(ctx, "prep_dir", ctx.dir), "runs", "R", "model.pt"), dev)
         self.eval_fn = self._make_eval(m_R)
         ev_R = self.eval_fn(m_R)
         self.ua_R, self.ra_R, self.ta_R, self.mia_R = ev_R["ua"], ev_R["ra"], ev_R["ta"], ev_R["mia"]
@@ -228,7 +218,8 @@ class Tuner:
         ev_O = self.eval_fn(m_O)
         del m_O
         self.ua_O, self.ra_O, self.ta_O, self.mia_O = ev_O["ua"], ev_O["ra"], ev_O["ta"], ev_O["mia"]
-        self.ta0 = self.ta_O
+        self.ta0, self.ra0 = self.ta_O, self.ra_O
+        self.j_O, self.j1_O, self.j2_O = float(ev_O["j"]), float(ev_O["j1"]), float(ev_O["j2"])
         self.avg_gap_O = float(np.mean([abs(self.ua_O - self.ua_R), abs(self.ra_O - self.ra_R),
                                          abs(self.ta_O - self.ta_R), abs(self.mia_O - self.mia_R)]))
         self.kl0 = float(ev_O["kl"])
@@ -264,14 +255,16 @@ class Tuner:
                     correct_ret += int((lg.float().argmax(1) == d.train_label[b]).sum())
                 ra = correct_ret / len(ids_ret)
 
-                ids_te = self.test_ids_t
-                correct_te = 0
-                for s in range(0, len(ids_te), 1000):
-                    b = ids_te[s:s + 1000]
-                    with torch.autocast(device_type=dev.type, dtype=torch.float16, enabled=use_amp):
-                        lg = model(d.eval_input(d.Xte[b]))
-                    correct_te += int((lg.float().argmax(1) == d.yte[b]).sum())
-                ta = correct_te / len(ids_te)
+                lt = predict(model, d, d.Xte[self.test_ids_t])                      # logits tune_test (2,000 mẫu)
+                ta = float((lt.argmax(1) == y_test).mean())
+                lcal = -log_softmax(lf_cal, axis=1)[np.arange(len(y_cal)), y_cal] if finite else None
+                ltest = -log_softmax(lt, axis=1)[np.arange(len(y_test)), y_test]
+                if finite and np.isfinite(lt).all():
+                    j1 = abs(ua - ta)
+                    j2 = abs(membership_auc(lcal, ltest) - 0.5)
+                    j = (j1 + j2) / 2
+                else:
+                    j1 = j2 = j = float("nan")
 
                 l_mia_t = predict(model, d, d.Xte[ctx.mia_test_idx_t])
                 l_mia_r = predict(model, d, d.X[ctx.mia_retain_idx_t])
@@ -280,22 +273,29 @@ class Tuner:
                 ref_l = l_R_cal if l_R_cal is not None else getattr(self, "logits_R_cal", lf_cal)
                 kl = float(kl_full(ref_l, lf_cal).mean()) if finite else float("nan")
 
-            return dict(ua=ua, ra=ra, ta=ta, mia=mia, kl=kl, retain_acc=ra, test_acc=ta, logits_F_cal=lf_cal,
-                        logits_mia_test=l_mia_t, logits_mia_retain=l_mia_r, finite=finite)
+            return dict(ua=ua, ra=ra, ta=ta, mia=mia, kl=kl, j=j, j1=j1, j2=j2, retain_acc=ra, test_acc=ta,
+                        tune_test_acc=ta, logits_F_cal=lf_cal, logits_mia_test=l_mia_t, logits_mia_retain=l_mia_r, finite=finite)
         return eval_fn
 
     def run_trial(self, method, hp, seed, trial=None):
         from .unlearn import run_unlearn, total_steps_of
-        best = dict(v=self.avg_gap_O, step=0, kl=self.kl0)
-        curve = [(0, self.avg_gap_O, 0.0, self.kl0)]
+        zero = dict(j1=self.j1_O, j2=self.j2_O, test_drop=0.0, ra_drop=0.0, kl=self.kl0, avg_gap=self.avg_gap_O,
+                    ua=self.ua_O, mia=self.mia_O, ra=self.ra_O, ta=self.ta_O)
+        best = dict(v=self.j_O, step=0, at=dict(zero))
+        curve = [(0, self.j_O, 0.0, 0.0, self.kl0, self.avg_gap_O)]
 
         def on_ckpt(step, ev, cks):
             test_drop = (self.ta0 - ev["ta"]) * 100
+            ra_drop = (self.ra0 - ev["ra"]) * 100
             avg_gap = float(np.mean([abs(ev["ua"] - self.ua_R), abs(ev["ra"] - self.ra_R),
                                      abs(ev["ta"] - self.ta_R), abs(ev["mia"] - self.mia_R)]))
-            curve.append((step, avg_gap, test_drop, ev["kl"]))
-            if test_drop <= C.V3_TUNE_TA_DROP_HARD_LIMIT and avg_gap < best["v"]:
-                best.update(v=avg_gap, step=step, kl=ev["kl"])
+            curve.append((step, ev["j"], test_drop, ra_drop, ev["kl"], avg_gap))
+            valid = (test_drop <= C.V3_TUNE_TA_DROP_HARD_LIMIT and ra_drop <= C.V3_TUNE_RA_DROP_HARD_LIMIT
+                     and np.isfinite(ev["j"]))
+            if valid and ev["j"] < best["v"]:
+                best.update(v=float(ev["j"]), step=step, at=dict(j1=ev["j1"], j2=ev["j2"], test_drop=test_drop, ra_drop=ra_drop,
+                                                              kl=ev["kl"], avg_gap=avg_gap, ua=ev["ua"], mia=ev["mia"],
+                                                              ra=ev["ra"], ta=ev["ta"]))
             if trial is not None:
                 trial.report(best["v"], step=len(cks) - 1)
                 if test_drop > C.V3_TUNE_PRUNE_DROP:
@@ -309,7 +309,7 @@ class Tuner:
         res = run_unlearn(method, hp, self.ctx, self.mask_all, seed, total_steps=total, eval_fn=self.eval_fn,
                           on_ckpt=on_ckpt)
         nan = res["stop_reason"] == "nan"
-        return dict(value=self.avg_gap_O if nan else best["v"], best_step=best["step"], kl=best["kl"],
+        return dict(value=self.j_O if nan else best["v"], best_step=best["step"], kl=best["at"]["kl"], at_best=best["at"],
                     nan=nan, stop=res["stop_reason"], curve=curve, seconds=time.perf_counter() - t0)
 
 
@@ -346,11 +346,12 @@ def optimize_study(optuna, method, tuner, out, name, bounds, n_total, t_total, b
                                 sampler=optuna.samplers.TPESampler(seed=seed, multivariate=True,
                                                                    n_startup_trials=C.V3_TUNE_STARTUP),
                                 pruner=optuna.pruners.NopPruner())
-    if len(study.trials) == 0:
-        try:
-            study.enqueue_trial(default_params(method))
-        except Exception:
-            pass
+    if len(study.trials) == 0 and name == method:                 # study chính: mặc định REGUN rồi các cấu hình khởi động nóng (mục 3c)
+        for params in [default_params(method)] + [dict(p) for p in C.V3_WARM_START.get(method, [])]:
+            try:
+                study.enqueue_trial(params)
+            except Exception:
+                pass
     tpath = os.path.join(out, f"optuna_time_{name}.json")
     spent = _read_time(tpath)
     done = len(_finished(study))
@@ -365,6 +366,8 @@ def optimize_study(optuna, method, tuner, out, name, bounds, n_total, t_total, b
         trial.set_user_attr("nan", bool(r["nan"]))
         trial.set_user_attr("best_step", int(r["best_step"]))
         trial.set_user_attr("kl_cal", float(r["kl"]))
+        for k in ("j1", "j2", "test_drop", "ra_drop", "avg_gap", "ua", "mia"):
+            trial.set_user_attr(k, float(r["at_best"][k]))
         trial.set_user_attr("stop", r["stop"])
         trial.set_user_attr("seconds", float(r["seconds"]))
         if r["stop"].startswith("pruned"):
@@ -387,10 +390,53 @@ def trials_table(study):
         r = dict(study=study.study_name, number=t.number, state=t.state.name, value=t.value,
                  nan=bool(t.user_attrs.get("nan", False)), best_step=t.user_attrs.get("best_step"),
                  kl_cal=t.user_attrs.get("kl_cal"), stop=t.user_attrs.get("stop"),
-                 seconds=t.user_attrs.get("seconds"))
+                 seconds=t.user_attrs.get("seconds"),
+                 **{k: t.user_attrs.get(k) for k in ("j1", "j2", "test_drop", "ra_drop", "avg_gap", "ua", "mia")})
         r.update({f"param_{k}": v for k, v in t.params.items()})
         rows.append(r)
     return rows
+
+
+def verify_after_tuning(comp, chosen, tuner):
+    """Kiểm chứng bắt buộc sau tuning (mục 3c): Spearman giữa J và KL(R||U) trên F_cal qua mọi trial hoàn tất; KL(R||U), Avg Gap,
+    UA và MIA của bộ đã chọn (trung bình 3 seed) so với O. Cờ nếu Spearman < 0.3 hoặc bộ chọn có KL tệ hơn O.
+    Không đổi mục tiêu sau khi thấy số."""
+    from scipy.stats import spearmanr
+    js = [t.value for t in comp if t.user_attrs.get("kl_cal") is not None]
+    kls = [t.user_attrs["kl_cal"] for t in comp if t.user_attrs.get("kl_cal") is not None]
+    rho = float(spearmanr(js, kls)[0]) if len(js) >= 3 and np.std(js) > 0 and np.std(kls) > 0 else float("nan")
+    ab = chosen["at_best"]
+    mean = lambda k: float(np.mean([a[k] for a in ab]))                    # noqa: E731
+    v = dict(spearman_J_KL=rho, n_trials_used=len(js), kl_O=tuner.kl0, kl_best=mean("kl"), avg_gap_O=tuner.avg_gap_O,
+             avg_gap_best=mean("avg_gap"), ua_O=tuner.ua_O, ua_best=mean("ua"), mia_O=tuner.mia_O, mia_best=mean("mia"),
+             j_O=tuner.j_O, j_best=chosen["mean"], j1_best=mean("j1"), j2_best=mean("j2"),
+             test_drop_best=mean("test_drop"), ra_drop_best=mean("ra_drop"))
+    flags = []
+    if np.isnan(rho) or rho < C.V3_TUNE_MIN_SPEARMAN:
+        flags.append(f"Spearman(J, KL(R||U)) = {rho:.3f} < {C.V3_TUNE_MIN_SPEARMAN}: J không tương quan đủ với KL tới R")
+    if v["kl_best"] > v["kl_O"]:
+        flags.append(f"bộ được chọn có KL(R||U) = {v['kl_best']:.3f} tệ hơn O ({v['kl_O']:.3f})")
+    v["flags"] = flags
+    return v
+
+
+def append_verify_diag(out, method, result):
+    """Ghi phần kiểm chứng sau tuning vào diag.md (mục 3c)."""
+    v = result.get("verify")
+    if not v:
+        return
+    L = [f"\n## Kiểm chứng sau tuning: {method}\n",
+         f"- Spearman(J, KL(R||U) trên F_cal) qua {v['n_trials_used']} trial hoàn tất: **{v['spearman_J_KL']:.3f}** (cờ nếu < {C.V3_TUNE_MIN_SPEARMAN})",
+         f"- J: O = {v['j_O']:.4f}, bộ chọn = {v['j_best']:.4f} (J1 {v['j1_best']:.4f}, J2 {v['j2_best']:.4f}); "
+         f"TA drop {v['test_drop_best']:.2f}, RA drop {v['ra_drop_best']:.2f} điểm",
+         "| chỉ số (F_cal, tại checkpoint min J) | O | bộ chọn |", "|---|---|---|",
+         f"| KL(R||U) | {v['kl_O']:.4f} | {v['kl_best']:.4f} |",
+         f"| Avg Gap | {v['avg_gap_O']:.4f} | {v['avg_gap_best']:.4f} |",
+         f"| UA (acc trên F_cal, nhãn train) | {v['ua_O']:.4f} | {v['ua_best']:.4f} |",
+         f"| MIA | {v['mia_O']:.4f} | {v['mia_best']:.4f} |"]
+    L += [f"- **CỜ:** {f}" for f in v["flags"]] or ["- không có cờ"]
+    with open(os.path.join(out, "diag.md"), "a", encoding="utf-8") as fh:
+        fh.write("\n".join(L) + "\n")
 
 
 def tune_method(method, tuner, out, budget_left_fn, dev_trials=None):
@@ -439,7 +485,8 @@ def tune_method(method, tuner, out, budget_left_fn, dev_trials=None):
     comp = [t for s in studies for t in s.trials if t.state.name == "COMPLETE" and not t.user_attrs.get("nan", False)]
     comp.sort(key=lambda t: (t.value, t.user_attrs.get("best_step", 1e9)))
     result = dict(method=method, n_trials=len(fin_all), n_complete=len(comp), nan_frac=nan_frac,
-                  avg_gap_O=tuner.avg_gap_O, boundary=ext, spent_optuna=spent)
+                  j_O=tuner.j_O, j1_O=tuner.j1_O, j2_O=tuner.j2_O, kl_O=tuner.kl0, avg_gap_O=tuner.avg_gap_O,
+                  boundary=ext, spent_optuna=spent)
     t0 = time.perf_counter()
     top = []
     for t in comp[:C.V3_TUNE_TOP_K]:                     # top-5: chạy lại mỗi bộ với 3 seed trên ALL (A)
@@ -448,7 +495,8 @@ def tune_method(method, tuner, out, budget_left_fn, dev_trials=None):
         vals = [r["value"] for r in runs]
         top.append(dict(params=t.params, hp=hp, trial_value=t.value, seed_values=vals, mean=float(np.mean(vals)),
                         std=float(np.std(vals)), any_nan=any(r["nan"] for r in runs),
-                        best_steps=[r["best_step"] for r in runs], curve=runs[0]["curve"]))
+                        best_steps=[r["best_step"] for r in runs], curve=runs[0]["curve"],
+                        at_best=[r["at_best"] for r in runs]))
     result["rerun_seconds"] = time.perf_counter() - t0
     valid = [c for c in top if not c["any_nan"]]
     if valid:
@@ -458,10 +506,11 @@ def tune_method(method, tuner, out, budget_left_fn, dev_trials=None):
                        best_steps=[int(x) for x in chosen["best_steps"]],
                        t_star=t_star_of(chosen["best_steps"]), rerun_table=[
                            {k: v for k, v in c.items() if k != "curve"} for c in top])
-        pd.DataFrame(chosen["curve"], columns=["step", "avg_gap", "test_drop", "kl_cal"]).to_csv(
+        pd.DataFrame(chosen["curve"], columns=["step", "J", "test_drop", "ra_drop", "kl_cal", "avg_gap"]).to_csv(
             os.path.join(out, f"tune_curve_{method}.csv"), index=False)
+        result["verify"] = verify_after_tuning(comp, chosen, tuner)
 
-    gain_ratio = (tuner.avg_gap_O - result.get("value_mean", tuner.avg_gap_O)) / max(tuner.avg_gap_O, 1e-12)
+    gain_ratio = (tuner.j_O - result.get("value_mean", tuner.j_O)) / max(tuner.j_O, 1e-12)
     result["gain_ratio"] = gain_ratio
     reasons = []
     if nan_frac > C.V3_TUNE_NAN_MAX_FRAC:
@@ -469,7 +518,9 @@ def tune_method(method, tuner, out, budget_left_fn, dev_trials=None):
     if not valid:
         reasons.append("không có bộ nào trong top-5 chạy đủ 3 seed mà không NaN")
     elif gain_ratio < C.V3_TUNE_MIN_GAIN_RATIO:
-        reasons.append(f"bộ tốt nhất chỉ giảm Avg Gap {gain_ratio * 100:.1f}% so với O (< {C.V3_TUNE_MIN_GAIN_RATIO * 100:.0f}%)")
+        reasons.append(f"bộ tốt nhất chỉ giảm J {gain_ratio * 100:.1f}% so với O (< {C.V3_TUNE_MIN_GAIN_RATIO * 100:.0f}%)")
+    if valid and result.get("verify", {}).get("flags"):
+        reasons += [f"kiểm chứng sau tuning bị gắn cờ: {f}" for f in result["verify"]["flags"]]
     if valid and result.get("t_star", 0) <= 0:
         reasons.append(f"T* = {result.get('t_star')} (trung vị best_step trên 3 seed chạy lại): không có checkpoint nào tốt hơn O, "
                        "không có mốc để đánh giá (mục 5)")

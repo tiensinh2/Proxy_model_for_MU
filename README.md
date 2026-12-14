@@ -120,52 +120,48 @@ Quyết định cài đặt ở chỗ spec v2 để mở:
   trong `/kaggle/input`); assert `clean_label` trùng nhãn CIFAR-100 train, in tỉ lệ nhiễu (kỳ vọng 0.40 ± 0.05) và số mẫu mỗi lớp;
   lệch hoặc không tải được thì dừng và báo, không thay bằng nhiễu tự sinh.
 
-## v3: unlearn chỉ trên các mẫu được phân loại "cần quên"
+## v3.1: unlearn chỉ trên top q% mẫu được chấm "cần quên" (docs/SETUP_v3.md)
 
-Đặc tả: [`docs/SETUP_v3.md`](docs/SETUP_v3.md). Code: `run_v3.py` (luồng một lệnh), `src/tune_v3.py` (Optuna), `src/unlearn.py`, `src/select_v3.py`, `src/metrics_v3.py`,
-`src/evaluate_v3.py`, `tests_v3.py`; dùng lại `src/data_v2.py`, `src/runs_v2.py`, `src/scores_v2.py`, `run_v2.py` (train). v3 tự train O, R, R2 và R_s, không cần output của v2.
+Một câu hỏi: nếu chỉ unlearn trên top q% forget set theo điểm của R_s, model có gần retrain hơn **ở cùng TA drop** so với unlearn cả F, so với chọn ngẫu nhiên cùng cỡ và so với chọn theo confidence của O? NegGrad, SCRUB, SalUn; A (CIFAR-100, F ngẫu nhiên) và B (CIFAR-100N).
+**v3.1 không dùng R hay R2 ở khâu chọn mẫu hay tuning** (R, R2 chỉ để đánh giá).
 
-```
-python run.py --exp v3 --datasets A,B --forget-sets 0,1,2 --out /kaggle/working/v3 [--time-budget-hours 11] [--reuse <output cũ>] [--extras] [--same-epoch]
-```
+### Chạy theo stage (mỗi stage một notebook, xem `notebooks/`)
 
-Thứ tự ưu tiên (mục 8, mỗi bước độc lập có `DONE`, dừng sạch khi còn dưới 30 phút ngân sách):
-1. tests không cần GPU và preflight (1 bước mỗi phương pháp);
-2. **Hparams đã chốt (spec 3d):** nếu có `hparams_v3_frozen.json` cạnh `run_v3.py` (hoặc `--hparams-file <đường dẫn>`), pipeline nạp nó (cần `hp` theo từng phương pháp và `T_star` là dict phương pháp -> số bước), ghi `hparams.json` đóng băng và **không chạy Optuna**. SCRUB: nếu 2 x `max_iters` < 1.5 T\* thì `max_iters` được nâng để chạm được 1.5 T\*. Nếu không có file thì chạy Optuna như dưới.
-   **Optuna** trên A, forget set 0: train O, rồi chọn siêu tham số cho NegGrad, SCRUB, SalUn -> `hparams.json` (đóng băng, dùng chung mọi chiến lược, dataset và forget set), kèm **T\*** của từng phương pháp (trung vị `best_step` của bộ được chọn trên 3 seed chạy lại ALL), chốt trước khi chạy bất kỳ chiến lược chọn nào;
-3. forget set 0, hai dataset: R, R2, R_s, điểm, chọn tập, tham chiếu, **72 run unlearn** (3 phương pháp x 12 run x 2 dataset: ALL, s_rs, s_hybrid, conf_O, mỗi chiến lược 3 seed. **ORACLE và RAND đang tắt** bằng `###` trong `src/select_v3.py::strategy_ids`; bỏ `###` ở hai dòng đó thì quay lại 21 run mỗi ô và 126 run tổng. Khi tắt, P2, cận trên ORACLE và cổng ORACLE >= RAND không đánh giá được và `summary.md` ghi rõ; seed unlearn i ghép với seed R_s i). Mọi chiến lược trong cùng (dataset, phương pháp) dùng cùng hparams, batch size, seed và chạy đúng cùng số bước T_max = 1.5 T\*, đánh giá ở các mốc {0.25, 0.5, 0.75, 1.0, 1.5} x T\* (mốc chính 1.0 T\*);
-4. biến thể phụ (chỉ khi có cờ): `--extras` thêm top-m, `--same-epoch` thêm ALL cùng số epoch trên forget set (mục 5);
-5. forget set 1, 2: split_seed và seed train khác, train lại O, R, R2, R_s, dùng lại `hparams.json`, chạy toàn bộ chiến lược;
-6. đánh giá: `summary.md` (cờ, Optuna, kết luận theo ô và theo forget set, tổng hợp qua forget set), `report_fs<f>.md`, `report_table_fs<f>.csv`, `report_interp_fs<f>.csv` (phân tích phụ cùng utility), `criteria_v3.csv`, `runs.csv` (cấu hình mỗi run), `timing.csv`, `figures_fs<f>/curves_<phương pháp>_<dataset>.png`.
+| Notebook | Lệnh | Việc |
+|---|---|---|
+| nb0_prep | `python run.py --exp v3 --stage prep --datasets A,B --out /kaggle/working/v3_prep` | split, train O, R, R2, R_s (3 seed), điểm, chọn top q%, `prep_manifest.json` (hash) |
+| nb1_neggrad, nb2_salun, nb3_scrub | `python run.py --exp v3 --stage method --method <m> --prep-dir /kaggle/input/v3-prep --datasets A,B --out /kaggle/working/v3_<m>` | kiểm tra hash, `bench_<m>.json`, Optuna (không R) hoặc `--hparams-file`, mọi run của phương pháp |
+| nb4_report | `python run.py --exp v3 --stage report --inputs <prep>,<neggrad>,<salun>,<scrub> --out /kaggle/working/v3_report` | gộp, nội suy, CI, tiêu chí, `report.md`, `summary.md` |
 
-Lỗi toàn vẹn dữ liệu -> `STOPPED_fs<f>_<dataset>.txt` rồi chạy tiếp; vấn đề chất lượng (test acc thấp, R và R2 lệch, trần nhiễu thấp, ORACLE kém RAND ở ô đầu tiên) chỉ gắn cờ.
-Phương pháp có run NaN hoặc 0 checkpoint -> `INVALID (n/N run NaN)` trong `summary.md`, không tính ô đó, và pipeline kết thúc với `lỗi: có`.
-Optuna không tuning được (tỉ lệ trial NaN > 50%, hoặc bộ tốt nhất không hạ forget acc F_cal ít nhất 5 điểm so với O) -> `TUNING_FAILED.md` và dừng, không tự chạy tiếp.
-`--time-budget-hours`: hết ngân sách thì hoàn tất bước đang chạy, ghi `RESUME.md`. `/kaggle/working` không được giữ giữa các phiên: lưu output thành Kaggle Dataset và chạy lại với `--reuse`;
-run chỉ được dùng lại khi cùng commit (sạch), split, seed, siêu tham số và tập forget; trạng thái Optuna (`optuna_*.db`, `tune_result_*.json`) được copy để chạy tiếp (không kiểm commit).
+`--stage all` chạy cả chuỗi trong một lệnh (DEV, hoặc máy có nhiều giờ). Thứ tự: nb0 trước; nb1 đến nb3 độc lập nhau (mỗi phiên một phương pháp); nb4 cuối.
+Lưu output mỗi notebook thành Kaggle Dataset; `--resume-dir` (= `--reuse`) nạp phiên trước; `--time-budget-hours` (mặc định 11, nên đặt thấp hơn giới hạn phiên của bạn) dừng sạch và ghi `RESUME.md`.
+Các cờ khác: `--forget-set k` (hoặc `--forget-sets 0,1,2`), `--hparams-file` (hparams và T* đã chốt, dùng lại cho forget set 1, 2), `--same-epoch` (biến thể phụ), `--q-extra` (q = 80% cho B).
 
-Bố cục output: `<out>/fs<f>/{A,B}/` (`split_X.npz`, `runs/`, `scores.csv`, `selection.*`, `reference.npz`, `timing_ref.json`, `retain_eval.npy`, `mia_*`, `unlearn/<phương pháp>/<chiến lược>/`),
-`<out>/hparams.json`, `optuna_<phương pháp>.db`, `optuna_trials_*.csv`, `tune_curve_*.csv`, `tune_result_*.json`.
+### Chọn mẫu và chiến lược
+n = ceil(q |F|); mọi chiến lược chọn mẫu chọn đúng n mẫu của cả F. q in {20, 40, 60}%, q chính 40% (q = 80% thêm cho B với `--q-extra`). Mỗi ô: ALL (3 seed) + với mỗi q: `s_rs`, `s_hybrid`, `conf_O`, `RAND` (3 seed mỗi cái). Seed unlearn i ghép với seed R_s i. **ORACLE đã bỏ.**
+Số run: NegGrad và SalUn 39 run mỗi ô (156 run cho A và B), SCRUB 39 (A) + 15 (B chỉ q = 40%) = 54; tổng 210 run cho một forget set.
+Chất lượng chọn (precision, recall, AUROC, AUPRC trên F_test so với nhãn s_main >= 0.5) chỉ để phân tích, ghi trong `report_fs*.md`.
 
-**Sửa lỗi NaN (mục 3b):** `isfinite(loss)` mỗi bước (dừng, giữ checkpoint hữu hạn gần nhất); gradient clipping (NegGrad, SCRUB); không dùng AMP fp16 cho các bước tối đa hóa loss (NegGrad, bước max của SCRUB);
-SCRUB tính KL bằng `log_softmax` (không log(0)); lịch checkpoint dày: mỗi bước trong 10 bước đầu, mỗi 5 bước tới 100, rồi mỗi 25 bước, tối đa 60, và luôn chứa các mốc {0.25, 0.5, 0.75, 1.0, 1.5} x T\* (làm tròn lên bội của 5). **Không có điều kiện dừng nào theo TA hay retain acc** (kể cả NegGrad); chỉ dừng khi loss NaN.
+### Ngân sách bước cố định và hai cách so sánh
+Mọi chiến lược trong cùng (dataset, phương pháp) dùng cùng hparams, batch size, seed và chạy đúng T_max = 1.5 T\* bước, không dừng theo TA hay retain (chỉ dừng khi loss NaN). Lịch checkpoint dày (tối đa 60) luôn chứa các mốc {0.25, 0.5, 0.75, 1.0, 1.5} x T\* (làm tròn lên bội của 5).
+- **So sánh CHÍNH:** cùng TA drop = 3 điểm (nội suy tuyến tính giữa hai checkpoint kề nhau trên đường cong TA drop, đo trên `tune_test_idx`; chưa tới thì `not_reached`, không ngoại suy), q = 40%. Nội suy cả mảng theo mẫu nên bootstrap vẫn đúng.
+- **Phụ:** TA drop 1, 2, 5; và cùng số bước ở các mốc theo T\*.
 
-**Optuna (mục 3c):** chỉ trên A, forget set 0, chiến lược ALL, seed 0. Mục tiêu = min Avg Gap tới R (|ΔUA| trên F_cal, |ΔRA| trên `tune_retain_idx`, |ΔTA| trên `tune_test_idx`, |ΔMIA|) trên các checkpoint có TA giảm <= 5 điểm so với O (tuning có dùng R, như các benchmark; không dùng F_test).
-`TPESampler(multivariate=True, n_startup_trials=20)`, storage sqlite; NegGrad 300 trial hoặc 60 phút, SCRUB 200 hoặc 90, SalUn 300 hoặc 90. Chỉ cắt trial khi NaN hoặc TA giảm > 15 điểm; trial NaN trả Avg Gap của O (đánh dấu `nan`). Top-5 trial chạy lại 3 seed, chọn bộ có trung bình thấp nhất, báo độ lệch giữa seed.
-**T\* của phương pháp = trung vị `best_step` của bộ được chọn trên 3 seed chạy lại**; ghi vào `hparams.json` (`t_star`). Nếu `hparams.json` đóng băng từ trước khi có T\*, `run_v3.py` suy T\* từ `tune_result_<phương pháp>.json` và ghi lại trước khi chạy chiến lược nào. Tham số liên tục sát biên (trong 5% khoảng log) thì mở biên 10 lần một lần duy nhất (study `<phương pháp>_ext`, nửa ngân sách).
+### Tiêu chí (mục 6)
+Chỉ số chính **KL(R || U)** trên F_test; 'hơn' = hiệu số ghép cặp theo seed (bootstrap 2000 lần theo mẫu và theo seed) có cận trên CI < 0. P1: hơn ALL. P2: hơn RAND cùng q. P3: T_total / T_retrain <= 0.30 ở mốc 1.0 T\* (mục 7b; `t_retrain_ref` đo trong chính phiên chạy phương pháp). P4 (báo cáo): hơn conf_O. Ô đạt khi P1 đến P3 đúng; đạt tổng thể khi >= 5 trên 6 ô.
+Các chỉ số khác (Leak_KL, OverForget_KL, JS, activation distance, |ΔUA|, |ΔMIA|, |ΔRA|, |ΔTA|) báo thành **bảng dấu** (tốt hơn / ngang / tệ hơn ALL theo CI ghép cặp); Avg Gap chỉ là cột phụ. Độ vững của P1 báo ở TA drop 2 và 5, q = 20% và 60%, mốc 1.0 T\*, theo từng forget set.
 
-Chỉ số (mỗi dataset x phương pháp x chiến lược x mốc in {0.25, 0.5, 0.75, 1.0, 1.5} T\*, mốc chính 1.0 T\*, trên toàn F_test): UA (= 1 - forget acc), RA, TA, MIA-efficacy, Avg Gap, KL(R||U), Leak_KL, OverForget_KL, JS, activation distance,
-UA tách selected/unselected/need/noneed, AUROC membership, T_total/T_retrain. MIA-efficacy: hồi quy logistic trên entropy phân biệt 500 mẫu retain cố định với 500 mẫu test cố định (không giao với test dùng cho TA).
+### Optuna không dùng R (mục 3c)
+Chỉ trên A, forget set 0, ALL, seed 0, mỗi phương pháp trong notebook của nó. J = (J1 + J2) / 2: J1 = |acc(F_cal; y_train) - acc(tune_test)|, J2 = |AUROC(-loss: F_cal so với tune_test) - 0.5|. Ràng buộc cứng: TA giảm <= 3 điểm (tune_test) và RA giảm <= 1 điểm (tune_retain). Giá trị trial = min J qua các checkpoint hợp lệ. Pruner chỉ cắt khi NaN hoặc TA giảm > 15 điểm; trial NaN trả J của O.
+`TPESampler(multivariate=True, n_startup_trials=20)`; NegGrad 200 trial hoặc 60 phút, SCRUB 150 hoặc 90, SalUn 200 hoặc 60; khởi động nóng bằng cấu hình mặc định REGUN và các cấu hình tốt của lần tuning theo R (`V3_WARM_START` trong `src/config.py`; **riêng `max_steps` và `max_iters` của các cấu hình này do code đặt, spec không nêu**). Top-5 chạy lại 3 seed, chọn bộ có J trung bình thấp nhất; **T\* = trung vị `best_step` trên 3 seed**; ghi `hparams_<phương pháp>.json`.
+**Kiểm chứng bắt buộc** (ghi vào `diag.md` và `summary.md`): Spearman(J, KL(R || U)) qua mọi trial; KL, Avg Gap, UA, MIA của bộ chọn so với O. Gắn cờ (và dừng, `TUNING_FAILED_<m>.md`) nếu Spearman < 0.3 hoặc bộ chọn có KL tệ hơn O. Không đổi mục tiêu sau khi thấy số.
+Nếu có `hparams_<phương pháp>.json` hoặc `hparams_v3_frozen.json` cạnh `run_v3.py` (hoặc `--hparams-file`), nạp nó thay vì chạy Optuna (cần `hp` và `T_star`). SCRUB: nếu 2 x `max_iters` < 1.5 T\* thì `max_iters` được nâng để chạm được 1.5 T\*.
 
-Quyết định cài đặt ở chỗ spec để mở:
-- **TA tính trên test trừ 500 mẫu MIA-test (9,500 mẫu)** vì spec yêu cầu hai tập không giao nhau; 500 mẫu MIA-retain lấy khác `retain_eval`.
-- **SCRUB:** tổng số bước = 2 x `max_iters` (pha max dài `max_iters` bước, rồi `max_iters` bước chỉ tối thiểu hóa), vì không gian tìm kiếm chỉ có `max_iters`.
-- **NaN trong Optuna:** trial trả Avg Gap của O (hoàn thành, gắn `nan`), không prune; chỉ prune khi TA giảm > 15 điểm.
-- Seed train của forget set f = seed gốc + 100 x f; `split_seed` = f; `retain_eval`, `mia_*` lấy theo seed f.
-- BatchNorm giữ thống kê chạy khi unlearn; SalUn: mặt nạ top `ratio` theo |gradient| của CE trên U tại O, nhãn ngẫu nhiên (khác nhãn thật) cho batch U cộng batch retain, đặt lại trọng số ngoài mặt nạ (kiểm tra `unmasked_params_changed = 0`).
-- Chi phí: T_unlearn = thời gian train tích lũy tới mốc 1.0 T\* (loại eval và lưu file; thời gian tới các mốc phụ được ghi thêm). T_select = T_train(R_s một seed) + T_infer(R_s) (+ T_infer(O) với s_hybrid); conf_O = T_infer(O); ALL và RAND = 0; ORACLE không có chi phí hợp lệ.
-  Báo cả một seed và ba seed; tiêu chí chi phí dùng một seed. Chi phí hiệu chỉnh θ (cần R và R2) và thời gian Optuna (`timing.csv`, step = optuna) là chi phí của thí nghiệm, không tính vào T_total.
-- θ: balanced accuracy cực đại trên F_cal, hoà thì θ lớn nhất. So sánh ở ngân sách bước cố định (mục 5), mốc chính 1.0 T\*. 'Hơn' trong P1, P2 (và P4) nghĩa là KL(R||U) và Avg Gap đều thấp hơn với hiệu số ghép cặp theo seed (bootstrap 2000 lần theo mẫu F_test và theo seed) có CI không chứa 0. So sánh cùng utility (nội suy tại TA drop = 1, 2, 3, 5 điểm, đo trên `tune_test_idx`, và 'tốt nhất trong các checkpoint có TA drop <= δ') chỉ là phân tích phụ.
-- Một ô đạt khi tồn tại S in {s_rs, s_hybrid} sao cho cùng một S thỏa P1, P2, P3; "có lợi chi phí" khi thêm chi phí (một seed) <= 0.30.
-- Ngưỡng cờ "test acc thấp bất thường" (0.60 cho A, 0.40 cho B) và "R, R2 lệch > 2 điểm" là ngưỡng của code (`V3_FLAG_*`).
-- Chưa cài NegGrad+ và biến thể đưa mẫu F không chọn vào retain (phụ). Chiến lược top-m: `--extras`.
+### Chi phí (mục 7b)
+Mỗi notebook phương pháp đo `bench_<m>.json` ở đầu phiên: 1 epoch train trên D trừ F và 1 epoch train R_s, nhân 50 -> `t_retrain_ref`, `t_rs_ref` trên GPU của phiên đó. T_unlearn = thời gian train cộng dồn tới mốc 1.0 T\* (nội suy theo TA drop cho các điểm so sánh khác); T_select = train R_s (1 seed) + suy luận. Báo T_total / T_retrain cho 1 seed và 3 seed, và gấp bao nhiêu lần ALL.
+
+### Đầu ra
+`summary.md` (bảng cấu hình, cờ, Optuna, kết luận theo ô, độ vững, bảng dấu), `report.md`, `report_fs<f>.md`, `report_table_fs<f>.csv` (mọi họ chiến lược x mọi điểm so sánh, kèm cột cấu hình), `report_robust_fs<f>.csv`, `criteria_v3.csv`, `runs.csv`, `timing.csv`, `figures_fs<f>/curves_<phương pháp>_<dataset>.png` (6 chỉ số theo số bước và theo TA drop, vùng min-max giữa seed).
+
+### Kiểm tra
+`MU_DEV=1 python tests_v3.py` (phần không cần GPU chạy được trên CPU). DEV dùng ảnh giả và mạng hẹp, chỉ kiểm tra pipeline.

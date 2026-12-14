@@ -1,9 +1,15 @@
-"""v3: bộ phân loại "cần quên" và các chiến lược chọn tập unlearn (mục 2). Chỉ cần CPU, đọc scores.csv của v2."""
+"""v3.1: chọn tập unlearn theo TOP q% CỐ ĐỊNH của F (mục 2), không dùng R hay R2 ở khâu chọn. Chỉ cần CPU, đọc scores.csv của v2.
+
+n = ceil(q * |F|); mọi chiến lược chọn mẫu chọn ĐÚNG n mẫu của cả F (nên RAND khớp chính xác kích thước). Nhãn "cần quên"
+(s_main >= 0.5, tính từ R và R2) chỉ dùng để ĐÁNH GIÁ chất lượng chọn (precision, AUROC, AUPRC trên F_test), không tham gia chọn.
+"""
 import json
+import math
 import os
+import re
 
 import numpy as np
-import pandas as pd
+from scipy.stats import rankdata
 
 from . import config as C
 
@@ -14,35 +20,57 @@ def _stop(msg):
 
 
 def parse_extras(extras):
-    """`extras`: False/True (True = top-m, tương thích bản cũ) hoặc tuple/set tên từ {'topm', 'same_epoch'} -> (topm, same_epoch)."""
+    """`extras`: False/None/True (không có nghĩa gì thêm) hoặc tuple/set tên từ {'same_epoch', 'q80'} -> (same_epoch, q_extra)."""
     if isinstance(extras, bool) or extras is None:
-        return bool(extras), False
+        return False, False
     ex = set(extras)
-    return "topm" in ex, "same_epoch" in ex
+    return "same_epoch" in ex, "q80" in ex
 
 
-# Thứ tự chiến lược (mục 2, 5): mọi chiến lược chạy 3 seed unlearn.
-# ĐANG TẮT: ORACLE và RAND (hai họ RAND cùng cỡ, cho s_rs và s_hybrid), để giảm số run từ 21 xuống 12 mỗi ô (72 run tổng).
-# Muốn chạy lại: bỏ `###` ở hai dòng phase1 bên dưới (các tập của chúng vẫn được tính sẵn trong selection.npz). Khi tắt, P2, cận trên
-# ORACLE, kết cục (c) và cổng ORACLE >= RAND không đánh giá được; summary.md ghi rõ điều đó.
-# Pha 1 (ALL), pha 2 (s_rs, s_hybrid, conf_O). Pha 3 chỉ còn các biến thể phụ (top-m với --extras; ALL cùng số epoch với --same-epoch).
-def strategy_ids(extras=False):
-    topm, same_epoch = parse_extras(extras)
+def qpct(q):
+    """0.4 -> 40 (khoá ổn định trong tên chiến lược)."""
+    return int(round(float(q) * 100))
+
+
+def q_list(method, exp, extras=False):
+    """Các q chạy cho (phương pháp, dataset) (mục 7): NegGrad và SalUn: cả A và B với {20, 40, 60}%; SCRUB: A với {20, 40, 60}%,
+    B chỉ q chính 40%. q = 80% (extras 'q80') thêm cho B, trừ SCRUB."""
+    _, q_extra = parse_extras(extras)
+    if method == "scrub" and exp == "B":
+        return tuple(C.V3_Q_SCRUB_B)
+    qs = tuple(C.V3_Q_LIST)
+    if q_extra and exp == "B" and method != "scrub":
+        qs = qs + tuple(C.V3_Q_B_EXTRA)
+    return qs
+
+
+def all_qs(extras=False):
+    """Mọi q mà make_selection dựng sẵn tập (không phụ thuộc phương pháp)."""
+    _, q_extra = parse_extras(extras)
+    return tuple(C.V3_Q_LIST) + (tuple(C.V3_Q_B_EXTRA) if q_extra else ())
+
+
+def n_select(q, n_f):
+    return int(math.ceil(round(float(q) * n_f, 9)))
+
+
+# Thứ tự chiến lược (mục 2, 7): ALL một lần (3 seed, không phụ thuộc q); với mỗi q: s_rs (3), s_hybrid (3), conf_O (3), RAND (3).
+# ORACLE đã bỏ ở v3.1. Pha 1 = ALL, pha 2 = các chiến lược chọn mẫu, pha 3 = biến thể phụ (ALL cùng số epoch với --same-epoch).
+def strategy_ids(method=None, exp=None, extras=False):
+    same_epoch, _ = parse_extras(extras)
     ks = C.V3_SEEDS
+    qs = q_list(method, exp, extras) if method is not None else all_qs(extras)
     phase1 = [f"ALL_k{k}" for k in ks]
-    ### phase1 += [f"ORACLE_k{k}" for k in ks]                                                      # cận trên, cần R
-    ### phase1 += [f"RAND_{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in ks]                      # đối chứng cùng cỡ (P2)
-    phase2 = [f"{s}_k{k}" for s in ("s_rs", "s_hybrid") for k in ks] + [f"conf_O_k{k}" for k in ks]
-    phase3 = []
-    if topm:
-        phase3 += [f"{s}_top{m}_k{k}" for s in ("s_rs", "s_hybrid") for m in C.V3_TOPM for k in ks]
-    if same_epoch:
-        phase3 += [f"ALL_ep_k{k}" for k in ks]
+    phase2 = []
+    for q in qs:
+        p = qpct(q)
+        phase2 += [f"{s}_q{p}_k{k}" for s in ("s_rs", "s_hybrid", "conf_O", "RAND") for k in ks]
+    phase3 = [f"ALL_ep_k{k}" for k in ks] if same_epoch else []
     return phase1, phase2, phase3
 
 
 def family_of(sid):
-    """Gom theo họ chiến lược: bỏ hậu tố seed _k<digit>: 's_rs_k2' -> 's_rs', 'ALL_k1' -> 'ALL', 'conf_O' -> 'conf_O'."""
+    """Gom theo họ chiến lược (bỏ hậu tố seed): 's_rs_q40_k2' -> 's_rs_q40', 'ALL_k1' -> 'ALL', 'ALL_ep_k0' -> 'ALL_ep'."""
     base, sep, k = sid.rpartition("_k")
     return base if sep and k.isdigit() else sid
 
@@ -52,26 +80,20 @@ def seed_of(sid):
     return int(k) if sep and k.isdigit() else 0
 
 
-def balanced_accuracy_threshold(score, label, cal):
-    """θ cực đại balanced accuracy trên F_cal khi dự đoán label bằng score >= θ. Hoà thì θ lớn nhất.
-    Trả (θ, BA trên F_cal). Dừng nếu F_cal thiếu một lớp."""
-    s, y = np.asarray(score)[cal], np.asarray(label)[cal]
-    if y.sum() < 1 or (~y).sum() < 1:
-        _stop("F_cal chỉ có một lớp nhãn đáp án; không hiệu chuẩn được θ.")
-    cand = np.unique(s)
-    pred = s[None, :] >= cand[:, None]
-    tpr = (pred & y[None, :]).sum(1) / y.sum()
-    tnr = (~pred & ~y[None, :]).sum(1) / (~y).sum()
-    ba = (tpr + tnr) / 2
-    j = np.where(ba == ba.max())[0][-1]
-    return float(cand[j]), float(ba[j])
+def q_of(sid):
+    """q (0.4) của một chiến lược hoặc họ; None cho ALL và ALL_ep (không phụ thuộc q)."""
+    m = re.search(r"_q(\d+)(?:_k\d+)?$", sid)
+    return int(m.group(1)) / 100 if m else None
 
 
-def balanced_accuracy(pred, label):
-    pred, label = np.asarray(pred, bool), np.asarray(label, bool)
-    if label.sum() == 0 or (~label).sum() == 0:
-        return float("nan")
-    return float(((pred & label).sum() / label.sum() + (~pred & ~label).sum() / (~label).sum()) / 2)
+def base_of(fam):
+    """Họ không kèm q: 's_rs_q40' -> 's_rs', 'RAND_q40' -> 'RAND'."""
+    return re.sub(r"_q\d+$", "", family_of(fam))
+
+
+def fam_q(base, q):
+    """Tên họ của chiến lược `base` ở q: ('s_rs', 0.4) -> 's_rs_q40'."""
+    return f"{base}_q{qpct(q)}"
 
 
 def check_scores_columns(df):
@@ -82,65 +104,83 @@ def check_scores_columns(df):
         _stop(f"scores.csv của v2 thiếu cột {miss}. Chạy xong stage 6 của v2 (đủ R_s {C.V3_RS_VARIANT} seed 0, 1, 2).")
 
 
+def average_precision(score, label):
+    """AUPRC (average precision) của score dự đoán label (bool); NaN nếu thiếu một lớp."""
+    s, y = np.asarray(score, float), np.asarray(label, bool)
+    if y.sum() == 0 or (~y).sum() == 0:
+        return float("nan")
+    order = np.argsort(-s, kind="stable")
+    yy = y[order]
+    tp = np.cumsum(yy)
+    prec = tp / np.arange(1, len(yy) + 1)
+    return float((prec * yy).sum() / yy.sum())
+
+
+def auroc(score, label):
+    s, y = np.asarray(score, float), np.asarray(label, bool)
+    if y.sum() == 0 or (~y).sum() == 0:
+        return float("nan")
+    r = rankdata(s)
+    return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
+
+
+def top_n_mask(score, n):
+    """n mẫu có điểm cao nhất; hoà thì lấy mẫu có chỉ số nhỏ hơn (tất định)."""
+    m = np.zeros(len(score), bool)
+    m[np.argsort(-np.asarray(score, float), kind="stable")[:n]] = True
+    return m
+
+
 def make_selection(df, extras=False):
-    """-> (masks: {strategy_id: bool(500)}, info: {...}). Mọi điểm S lấy từ logits R_s đã lưu (qua scores.csv);
-    R và R2 chỉ dùng cho nhãn đáp án (hiệu chuẩn θ) và ORACLE. Mọi chiến lược có đủ ba seed unlearn: tập chọn của ALL, ORACLE,
-    conf_O giống nhau giữa các seed (chỉ seed chạy khác); S_k và RAND_S_k dùng seed R_s = k (ghép cặp với seed unlearn k)."""
-    topm, same_epoch = parse_extras(extras)
+    """-> (masks: {strategy_id: bool(|F|)}, info: {...}). Điểm S lấy từ logits R_s đã lưu (qua scores.csv); không dùng R, R2.
+    Chọn top n = ceil(q |F|) cho mọi q trong all_qs(extras); seed R_s k = seed unlearn k (ghép cặp); conf_O cùng một tập cho cả ba seed;
+    RAND: n mẫu ngẫu nhiên, rng theo (k, q). Chất lượng chọn (precision, AUROC, AUPRC trên F_test so với s_main >= 0.5) chỉ để phân tích."""
+    same_epoch, _ = parse_extras(extras)
     check_scores_columns(df)
-    n = len(df)
-    cal = (df["split"] == "cal").to_numpy()
+    nF = len(df)
     test = (df["split"] == "test").to_numpy()
     label = df["s_main"].to_numpy() >= C.V3_NEED_TAU
     masks, info = {}, {}
-    info["label"] = dict(n_need=int(label.sum()), n_need_cal=int(label[cal].sum()),
-                         n_need_test=int(label[test].sum()))
+    info["label"] = dict(n_need=int(label.sum()), n_need_test=int(label[test].sum()),
+                         n_need_cal=int(label[(df["split"] == "cal").to_numpy()].sum()), need_rate=float(label.mean()))
 
-    def thr_info(m, th, ba_cal):
-        return dict(theta=th, ba_cal=ba_cal, ba_test=balanced_accuracy(m[test], label[test]),
-                    n_selected=int(m.sum()), n_selected_test=int((m & test).sum()),
-                    tpr_test=float((m & label)[test].sum() / max(label[test].sum(), 1)),
-                    tnr_test=float((~m & ~label)[test].sum() / max((~label)[test].sum(), 1)))
+    def quality(m, score=None):
+        sel_t = m & test
+        d = dict(n_selected=int(m.sum()), n_selected_test=int(sel_t.sum()),
+                 precision_test=float(label[sel_t].mean()) if sel_t.any() else float("nan"),
+                 recall_test=float((label & sel_t).sum() / max(label[test].sum(), 1)))
+        if score is not None:
+            d["auroc_test"] = auroc(np.asarray(score)[test], label[test])
+            d["auprc_test"] = average_precision(np.asarray(score)[test], label[test])
+        return d
 
-    def add_threshold(sid, score):
-        th, ba_cal = balanced_accuracy_threshold(score, label, cal)
-        m = score >= th
-        masks[sid] = m
-        info[sid] = thr_info(m, th, ba_cal)
-
-    # chiến lược không phụ thuộc seed R_s: cùng một tập cho cả ba seed unlearn
-    th_c, ba_c = balanced_accuracy_threshold(df["s_conf_O"].to_numpy(), label, cal)
-    conf = df["s_conf_O"].to_numpy() >= th_c
     for k in C.V3_SEEDS:
-        masks[f"ALL_k{k}"] = np.ones(n, bool)
-        masks[f"ORACLE_k{k}"] = label.copy()
-        masks[f"conf_O_k{k}"] = conf.copy()
-        info[f"ALL_k{k}"] = dict(n_selected=n, n_selected_test=int(test.sum()))
-        info[f"ORACLE_k{k}"] = dict(n_selected=int(label.sum()), n_selected_test=int((label & test).sum()))
-        info[f"conf_O_k{k}"] = thr_info(conf, th_c, ba_c)
-    for si, (S, pre) in enumerate((("s_rs", "om_p_Rs"), ("s_hybrid", "kl_RsO"))):
+        masks[f"ALL_k{k}"] = np.ones(nF, bool)
+        info[f"ALL_k{k}"] = dict(n_selected=nF, n_selected_test=int(test.sum()), precision_test=float(label[test].mean()),
+                                 recall_test=1.0)
+    s_conf = df["s_conf_O"].to_numpy()
+    for q in all_qs(extras):
+        p, n = qpct(q), n_select(q, nF)
+        conf = top_n_mask(s_conf, n)
         for k in C.V3_SEEDS:
-            score = df[f"{pre}__{C.V3_RS_VARIANT}__s{k}"].to_numpy()
-            add_threshold(f"{S}_k{k}", score)
-            size = int(masks[f"{S}_k{k}"].sum())
-            rng = np.random.default_rng(np.random.SeedSequence([k, si, 5]))
-            r = np.zeros(n, bool)
-            r[rng.choice(n, size=size, replace=False)] = True        # ngẫu nhiên cùng cỡ, rng theo k
-            masks[f"RAND_{S}_k{k}"] = r
-            info[f"RAND_{S}_k{k}"] = dict(n_selected=size, n_selected_test=int((r & test).sum()))
-            if topm:
-                for m in C.V3_TOPM:
-                    t = np.zeros(n, bool)
-                    t[np.argsort(-score, kind="stable")[:m]] = True
-                    masks[f"{S}_top{m}_k{k}"] = t
-                    info[f"{S}_top{m}_k{k}"] = dict(n_selected=m, n_selected_test=int((t & test).sum()),
-                                                    ba_test=balanced_accuracy(t[test], label[test]))
-    if same_epoch:                                                  # biến thể cùng số epoch trên forget set (mục 5)
+            masks[f"conf_O_q{p}_k{k}"] = conf.copy()
+            info[f"conf_O_q{p}_k{k}"] = quality(conf, s_conf)
+            for S, pre in (("s_rs", "om_p_Rs"), ("s_hybrid", "kl_RsO")):
+                score = df[f"{pre}__{C.V3_RS_VARIANT}__s{k}"].to_numpy()
+                m = top_n_mask(score, n)
+                masks[f"{S}_q{p}_k{k}"] = m
+                info[f"{S}_q{p}_k{k}"] = quality(m, score)
+            rng = np.random.default_rng(np.random.SeedSequence([k, p, 5]))
+            r = np.zeros(nF, bool)
+            r[rng.choice(nF, size=n, replace=False)] = True
+            masks[f"RAND_q{p}_k{k}"] = r
+            info[f"RAND_q{p}_k{k}"] = quality(r)
+    if same_epoch:                                      # biến thể cùng số epoch (mục 5): ALL nhiều bước hơn |F| / n bước, n theo q chính
+        n_main = n_select(C.V3_Q_MAIN, nF)
         for k in C.V3_SEEDS:
-            n_u = max(int(masks[f"s_hybrid_k{k}"].sum()), 1)
-            masks[f"ALL_ep_k{k}"] = np.ones(n, bool)
-            info[f"ALL_ep_k{k}"] = dict(n_selected=n, n_selected_test=int(test.sum()), step_scale=float(n) / n_u,
-                                        ref="s_hybrid", n_ref=n_u)
+            masks[f"ALL_ep_k{k}"] = np.ones(nF, bool)
+            info[f"ALL_ep_k{k}"] = dict(n_selected=nF, n_selected_test=int(test.sum()), step_scale=float(nF) / n_main,
+                                        ref_q=C.V3_Q_MAIN, n_ref=n_main)
     return masks, info
 
 

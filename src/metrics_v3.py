@@ -35,6 +35,15 @@ def leak_overforget(logits_R, logits_U, y, need):
     return leak, over
 
 
+def leak_over_ps(logits_R, logits_U, y):
+    """Từng mẫu: (1[p_U(y) > p_R(y)] * kl, 1[p_U(y) < p_R(y)] * kl). Trung bình trên `need` / `noneed` cho Leak_KL / OverForget_KL;
+    giữ theo mẫu để bootstrap."""
+    lpr, _, _ = label_logp(logits_R, y)
+    lpu, _, _ = label_logp(logits_U, y)
+    kl = binary_kl(logits_R, logits_U, y)
+    return np.where(lpu > lpr, kl, 0.0), np.where(lpu < lpr, kl, 0.0)
+
+
 def membership_auc(loss_members, loss_nonmembers):
     """AUROC của điểm -loss phân biệt mẫu 'thành viên' (đã train) với 'không thành viên' (test).
     0.5 = không phân biệt được. NaN nếu một bên < V3_MIA_MIN_N."""

@@ -1,23 +1,21 @@
-"""v3: unlearn chỉ trên các mẫu được phân loại "cần quên" (docs/SETUP_v3.md). MỘT lệnh, tự chạy toàn bộ.
+"""v3.1: unlearn chỉ trên top q% mẫu của forget set được chấm "cần quên" (docs/SETUP_v3.md). Chạy theo STAGE, mỗi stage một notebook:
 
-    python run.py --exp v3 --datasets A,B --out /kaggle/working/v3 [--time-budget-hours 11] [--reuse <thư mục output cũ>]
+    python run.py --exp v3 --stage prep   --datasets A,B --out /kaggle/working/v3_prep
+    python run.py --exp v3 --stage method --method neggrad --prep-dir /kaggle/input/v3-prep --out /kaggle/working/v3_neggrad
+    python run.py --exp v3 --stage report --inputs /kaggle/input/v3-prep,/kaggle/input/v3-neggrad,... --out /kaggle/working/v3_report
+    python run.py --exp v3 --stage all    ...   (prep, cả ba method, report trong một lệnh; dùng cho DEV và máy có nhiều giờ)
 
-Thứ tự (mục 8, mỗi bước độc lập có DONE, dừng sạch khi còn dưới 30 phút ngân sách):
-  0. tests không cần GPU, preflight 1 bước mỗi phương pháp
-  1. A (forget set 0): split, train O -> Optuna cho NegGrad, SCRUB, SalUn -> hparams.json (đóng băng, kèm T* của từng phương pháp)
-  2. forget set 0: mọi dataset: R, R2, R_s, điểm, chọn tập, tham chiếu, 72 run unlearn (3 phương pháp x 12 run x 2 dataset; ORACLE và RAND đang tắt bằng ### trong select_v3.strategy_ids, bật lại thì 126 run;
-     mọi chiến lược chạy 3 seed). Mọi chiến lược trong cùng (dataset, phương pháp) chạy đúng cùng số bước T_max = 1.5 T*, đánh giá ở các
-     mốc {0.25, 0.5, 0.75, 1.0, 1.5} x T* (mục 5); không có điều kiện dừng nào theo TA hay retain, chỉ dừng khi loss NaN
-  3. (chỉ khi --extras hoặc --same-epoch) biến thể phụ: top-m, ALL cùng số epoch
-  4. forget set 1, 2 (--forget-sets): train lại O, R, R2, R_s với split_seed và seed khác, dùng lại hparams.json (cả T*), chạy toàn bộ chiến lược
-  5. đánh giá và báo cáo
-Lỗi toàn vẹn dữ liệu -> STOPPED_fs<f>_<dataset>.txt rồi chạy tiếp. Vấn đề chất lượng -> cờ trong summary.md. Phương pháp có run NaN ->
-INVALID trong summary.md và pipeline kết thúc với `lỗi: có`. Optuna không tuning được -> TUNING_FAILED.md và dừng, không tự chạy tiếp.
---time-budget-hours: hết ngân sách thì hoàn tất bước đang chạy, ghi RESUME.md và thoát sạch.
-Output: <out>/fs<f>/{A,B}/..., <out>/summary.md, report_fs<f>.md, report_table_fs<f>.csv, report_interp_fs<f>.csv, criteria_v3.csv, runs.csv,
-timing.csv, hparams.json, optuna_*.db, optuna_trials_*.csv, tune_curve_*.csv, figures_fs<f>/.
+- prep (nb0): split, train O, R, R2, R_s (seed 0, 1, 2), scores, chọn top q% (không dùng R), reference, `prep_manifest.json` (hash).
+- method (nb1 đến nb3): kiểm tra hash khớp prep, đo `bench_<method>.json` (t_retrain_ref, t_rs_ref trên GPU của phiên), Optuna (không dùng R) hoặc nạp
+  `--hparams-file`, rồi chạy mọi run của phương pháp: ALL (3 seed) và với mỗi q: s_rs, s_hybrid, conf_O, RAND (3 seed mỗi cái). Mọi chiến lược chạy đúng cùng
+  số bước T_max = 1.5 T* (không dừng theo TA hay retain); đánh giá ở TA drop (nội suy) và ở các mốc {0.25, 0.5, 0.75, 1.0, 1.5} x T*.
+- report (nb4): gộp các input (liên kết), đánh giá, summary.md.
+Mỗi bước có DONE, dừng sạch khi còn dưới 30 phút ngân sách (`--time-budget-hours`, ghi RESUME.md). `--resume-dir` (hoặc `--reuse`) nạp lại phiên trước.
+Lỗi toàn vẹn dữ liệu -> STOPPED_fs<f>_<dataset>.txt rồi chạy tiếp. Phương pháp có run NaN -> INVALID trong summary.md.
+Optuna không tuning được -> TUNING_FAILED_<method>.md và dừng.
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -32,8 +30,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from src import config as C                                                                   # noqa: E402
 from src.schedule_v3 import ckpt_schedule, milestone_steps                                      # noqa: E402
-from src.select_v3 import (check_scores_columns, make_selection, save_selection, seed_of,    # noqa: E402
-                           strategy_ids)
+from src.select_v3 import (check_scores_columns, load_selection, make_selection, parse_extras, qpct,  # noqa: E402
+                           save_selection, seed_of, strategy_ids)
 
 HP_SOURCE = ("Do Optuna chọn (mục 3c): chỉ trên A, forget set 0, chiến lược ALL, seed 0; mục tiêu = min Avg Gap tới R (|ΔUA| trên F_cal, "
              "|ΔRA| trên tune_retain_idx, |ΔTA| trên tune_test_idx, |ΔMIA|) với ràng buộc TA giảm <= 5 điểm so với O; top-5 trial chạy lại 3 seed. "
@@ -165,6 +163,8 @@ def make_ctx(env, fs, exp):
     c2 = v2.exp(exp)
     split, dev = c2.split, v2.device
     d = os.path.join(env.out, f"fs{fs}", exp)
+    os.makedirs(d, exist_ok=True)
+    prep_dir = os.path.join(getattr(env, "prep_out", env.out), f"fs{fs}", exp)           # nơi đọc O, R, scores, selection (prep)
     ix = fixed_indices(d, split, int(c2.data.Xte.shape[0]), fs)
     assert np.intersect1d(ix["mia_test_idx"], ix["ta_idx"]).size == 0
     assert np.intersect1d(ix["tune_test_idx"], ix["ta_idx"]).size == 0
@@ -174,8 +174,8 @@ def make_ctx(env, fs, exp):
     T = lambda a: torch.as_tensor(a, device=dev)                                              # noqa: E731
     ctx = Ctx()
     ctx.fs, ctx.exp, ctx.dir, ctx.data, ctx.split, ctx.device, ctx.smoke = fs, exp, d, c2.data, split, dev, False
-    ctx.v2ctx, ctx.v2env = c2, v2
-    ctx.O_path = os.path.join(d, "runs", "O", "model.pt")
+    ctx.v2ctx, ctx.v2env, ctx.prep_dir = c2, v2, prep_dir
+    ctx.O_path = os.path.join(prep_dir, "runs", "O", "model.pt")
     ctx.retain_ids_t = T(split.D_r_ids)
     ctx.retain_eval_ids_t, ctx.ta_idx_t = T(ix["retain_eval"]), T(ix["ta_idx"])
     ctx.mia_test_idx_t, ctx.mia_retain_idx_t = T(ix["mia_test_idx"]), T(ix["mia_retain_idx"])
@@ -247,12 +247,12 @@ def try_reuse_unlearn(rbase, d, exp, method, sid, mask, hp, commit, t_star=None,
 
 
 def copy_optuna_state(reuse, out):
-    """Chạy tiếp Optuna qua phiên Kaggle: copy hparams.json và storage sqlite (không kiểm commit; xem README)."""
+    """Chạy tiếp Optuna qua phiên Kaggle: copy hparams_<method>.json, bench và storage sqlite (không kiểm commit; xem README)."""
     if not reuse:
         return
     n = 0
     for f in sorted(os.listdir(reuse)):
-        if f == "hparams.json" or f.startswith(("optuna_", "tune_")):
+        if f.startswith(("hparams_", "optuna_", "tune_", "bench_")) and os.path.isfile(os.path.join(reuse, f)):
             d = os.path.join(out, f)
             if not os.path.exists(d):
                 shutil.copy2(os.path.join(reuse, f), d)
@@ -336,13 +336,13 @@ def scores_stage(env, ctx):
     check_scores_columns(df)
     masks, info = make_selection(df, env.extras)
     save_selection(d, masks, info)
-    banner(f"[fs{ctx.fs}/{ctx.exp}] chọn tập unlearn (θ trên F_cal, báo cáo trên F_test)")
-    print(f"  nhãn đáp án (s_main >= {C.V3_NEED_TAU}): {info['label']}")
-    for sid in strategy_ids(env.extras)[1]:
-        i = info[sid]
-        if "theta" in i:
-            print(f"  {sid}: θ={i['theta']:.5g}, BA cal {i['ba_cal']:.3f}, BA test {i['ba_test']:.3f}, |U|={i['n_selected']} "
-                  f"(F_test: {i['n_selected_test']})")
+    banner(f"[fs{ctx.fs}/{ctx.exp}] chọn tập unlearn: top q% cố định (không dùng R), chất lượng chọn báo trên F_test")
+    print(f"  nhãn đáp án chỉ để phân tích (s_main >= {C.V3_NEED_TAU}): {info['label']}")
+    for q in C.V3_Q_LIST:
+        for base in ("s_rs", "s_hybrid", "conf_O", "RAND"):
+            i = info[f"{base}_q{qpct(q)}_k0"]
+            print(f"  {base}_q{qpct(q)} (seed 0): n={i['n_selected']} (F_test {i['n_selected_test']}), precision {i['precision_test']:.3f}, "
+                  f"recall {i['recall_test']:.3f}" + (f", AUROC {i['auroc_test']:.3f}, AUPRC {i['auprc_test']:.3f}" if 'auroc_test' in i else ""))
     ev, logs = [], {}
     for rid in ("O", "R", "R2"):
         m = load_model(os.path.join(d, "runs", rid, "model.pt"), ctx.device)
@@ -386,7 +386,7 @@ def run_plan(env, ctx, method, sid, hp):
     Mọi chiến lược chạy đúng T_max = 1.5 T* của phương pháp; riêng biến thể cùng số epoch của ALL (ALL_ep) nhân số bước với
     |F| / |U(s_hybrid)| (cả độ dài pha tối đa hóa của SCRUB)."""
     t_star = env.t_star[method]
-    info = json.load(open(os.path.join(ctx.dir, "selection.json"))).get(sid, {})
+    info = (getattr(ctx, "sel_info", None) or json.load(open(os.path.join(ctx.prep_dir, "selection.json")))).get(sid, {})
     scale = float(info.get("step_scale", 1.0))
     ms = milestone_steps(t_star, scale)
     total = max(ms.values())
@@ -441,75 +441,135 @@ def execute_unlearn(env, ctx, method, sid, hp, masks, rbase, commit):
     print(f"  xong {sid}: {n_ck} checkpoint, dừng vì {res['stop_reason']}, TA giảm {drop:.2f} điểm, "
           f"{res['seconds']:.0f}s (train, loại eval)", flush=True)
     if method not in env.method_secs and not C.DEV:
-        env.method_secs[method] = res["seconds"]
+        env.method_secs[method] = time.time() - t0            # thời gian thật của run đầu tiên, GỒM đánh giá và lưu file (mục 7)
         print_estimate(env, method)
 
 
 def print_estimate(env, method):
     from src.evaluate_v3 import run_done
-    left = lambda m: sum(1 for f in env.forget_sets for e in env.datasets for s in sum(strategy_ids(env.extras), [])   # noqa: E731
+    left = lambda m: sum(1 for f in env.forget_sets for e in env.datasets for s in sum(strategy_ids(m, e, env.extras), [])   # noqa: E731
                          if not run_done(os.path.join(env.out, f"fs{f}"), e, m, s))
     known = sum(env.method_secs[m] * left(m) for m in env.method_secs)
-    unknown = [m for m in C.V3_METHODS if m not in env.method_secs]
+    unknown = [m for m in env.methods if m not in env.method_secs]
     if unknown:
         known += sum(float(np.mean(list(env.method_secs.values()))) * left(m) for m in unknown)
     h = known / 3600
     print(f"[ước lượng] run unlearn hợp lệ đầu tiên của {method}: {env.method_secs[method]:.0f}s. Còn "
-          f"{sum(left(m) for m in C.V3_METHODS)} run unlearn (mọi forget set trong --forget-sets): ~{h:.2f} giờ GPU "
-          f"({'thô: chưa đo ' + ', '.join(unknown) + '; ' if unknown else ''}chưa tính eval). "
+          f"{sum(left(m) for m in env.methods)} run unlearn (mọi forget set trong --forget-sets): ~{h:.2f} giờ GPU "
+          f"({'thô: chưa đo ' + ', '.join(unknown) + '; ' if unknown else ''}gồm thời gian đánh giá). "
           f"Quota đặt {env.quota:.1f} giờ -> {'VƯỢT quota' if h > env.quota else 'trong quota'}. In thời gian thật sau mỗi bước.", flush=True)
 
 
-def unlearn_phase(env, ctx, hp_all, rbase, commit, phase, first_cell):
-    """phase 12: pha 1 + pha 2 (cổng ORACLE >= RAND ở ô đầu tiên: chỉ gắn cờ; bỏ qua khi ORACLE và RAND đang tắt); phase 3: biến thể phụ (top-m, ALL cùng số epoch)."""
-    from src.evaluate_v3 import cell_gate
-    from src.select_v3 import load_selection
-    masks = load_selection(ctx.dir)
-    if not set(sum(strategy_ids(env.extras), [])) <= set(masks):      # selection.npz cũ (tên chiến lược cũ hoặc thiếu biến thể phụ)
-        import pandas as pd
-        masks, info = make_selection(pd.read_csv(os.path.join(ctx.dir, "scores.csv")), env.extras)
-        save_selection(ctx.dir, masks, info)
-        print(f"  [fs{ctx.fs}/{ctx.exp}] tính lại selection.npz cho lịch chiến lược hiện tại ({len(masks)} tập)")
-    p1, p2, p3 = strategy_ids(env.extras)
-    for method in C.V3_METHODS:
-        name = f"unlearn_{method}" if phase == 12 else f"extra_{method}"
-        if marked(ctx.dir, name):
-            continue
-        hp = hp_all[method]
-        if phase == 12:
-            for sid in p1:
-                execute_unlearn(env, ctx, method, sid, hp, masks, rbase, commit)
-            if (ctx.fs, ctx.exp, method) == first_cell:
-                ok, msg = cell_gate(os.path.join(env.out, f"fs{ctx.fs}"), ctx.exp, method, extras=env.extras)
-                print(("[kiểm tra ô đầu tiên] " if ok else "[CỜ ô đầu tiên] ") + msg)
-            for sid in p2:
-                execute_unlearn(env, ctx, method, sid, hp, masks, rbase, commit)
-        else:
-            for sid in p3:
-                execute_unlearn(env, ctx, method, sid, hp, masks, rbase, commit)
-        mark(ctx.dir, name)
+def load_masks(ctx, extras):
+    """Mặt nạ chọn từ thư mục prep (chỉ đọc). Nếu thiếu chiến lược (selection cũ, hoặc thiếu biến thể phụ) thì tính lại từ scores.csv của prep;
+    chỉ ghi lại khi thư mục prep cũng là thư mục ghi (stage prep hoặc all). Gán ctx.sel_info."""
+    import pandas as pd
+    masks = load_selection(ctx.prep_dir)
+    info = json.load(open(os.path.join(ctx.prep_dir, "selection.json")))
+    need = set(strategy_ids(None, None, extras)[0] + strategy_ids(None, None, extras)[1] + strategy_ids(None, None, extras)[2])
+    if not need <= set(masks):
+        masks, info = make_selection(pd.read_csv(os.path.join(ctx.prep_dir, "scores.csv")), extras)
+        if os.path.abspath(ctx.prep_dir) == os.path.abspath(ctx.dir):
+            save_selection(ctx.dir, masks, info)
+        print(f"  [fs{ctx.fs}/{ctx.exp}] tính lại các tập chọn cho lịch chiến lược hiện tại ({len(masks)} tập)")
+    ctx.sel_info = info
+    return masks
 
 
-def prepare_dataset(env, fs, exp, reuse, commit, only_O=False):
-    """Split và kiểm tra toàn vẹn; train (O hoặc đủ O, R, R2, R_s). Trả ctx."""
+def unlearn_phase(env, ctx, method, hp, rbase, commit, phase):
+    """phase 12: ALL rồi các chiến lược chọn (mọi q) cho một phương pháp; phase 3: biến thể phụ (ALL cùng số epoch)."""
+    masks = load_masks(ctx, env.extras)
+    p1, p2, p3 = strategy_ids(method, ctx.exp, env.extras)
+    name = f"unlearn_{method}" if phase == 12 else f"extra_{method}"
+    if marked(ctx.dir, name):
+        return
+    for sid in (p1 + p2 if phase == 12 else p3):
+        execute_unlearn(env, ctx, method, sid, hp, masks, rbase, commit)
+    mark(ctx.dir, name)
+
+
+def prepare_dataset(env, fs, exp, reuse, commit):
+    """Split và kiểm tra toàn vẹn; train đủ O, R, R2, R_s. Trả ctx (stage prep hoặc all)."""
     from tests_v2 import check_split_v2
     os.makedirs(os.path.join(env.out, f"fs{fs}", exp), exist_ok=True)
     c2 = get_fsenv(env, fs).exp(exp)                              # tạo hoặc nạp split (split_seed = fs)
-    check_split_v2(c2.split, exp)                                 # toàn vẹn: |F|, nhóm, F giao (D \ F) = rỗng, ...
+    check_split_v2(c2.split, exp)                                 # toàn vẹn: |F|, nhóm, F giao (D trừ F) = rỗng, ...
     ctx = make_ctx(env, fs, exp)
     mark(ctx.dir, "split")
-    train_stage(env, ctx, reuse, commit, only_O=only_O)
+    train_stage(env, ctx, reuse, commit)
     return ctx
 
 
-def core_dataset(env, fs, exp, hp_all, reuse, commit, first_cell, phase):
-    """phase 12 hoặc 3 cho một (forget set, dataset). Phase 3 chỉ chạy khi phase 12 đã xong."""
-    banner(f"forget set {fs}, dataset {exp}, " + ("pha chính" if phase == 12 else "seed phụ của ALL và conf_O"))
-    ctx = prepare_dataset(env, fs, exp, reuse, commit)
-    if not marked(ctx.dir, "scores"):
-        scores_stage(env, ctx)
-        mark(ctx.dir, "scores")
-    unlearn_phase(env, ctx, hp_all, reuse_base(reuse, fs), commit, phase, first_cell)
+def data_hash(ctx):
+    """Hash của dữ liệu và split: F, D trừ F và nhãn huấn luyện (nhãn nhiễu của B nằm trong đó)."""
+    h = hashlib.sha256()
+    for a in (ctx.split.F_ids, ctx.split.D_r_ids):
+        h.update(np.ascontiguousarray(np.asarray(a, dtype=np.int64)).tobytes())
+    h.update(np.ascontiguousarray(ctx.data.train_label.detach().cpu().numpy().astype(np.int64)).tobytes())
+    return h.hexdigest()
+
+
+def file_hash(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for blk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def write_manifest(ctx, commit):
+    """prep_manifest.json (mục 1): commit, split_seed, hash dữ liệu và hash trọng số O; stage method kiểm lại trước khi dùng."""
+    json.dump(dict(commit=commit, split_seed=ctx.fs, dataset=ctx.exp, data_hash=data_hash(ctx), O_hash=file_hash(ctx.O_path),
+                   n_forget=int(len(ctx.split.F_ids)), q_list=list(C.V3_Q_LIST), dev=C.DEV),
+              open(os.path.join(ctx.dir, "prep_manifest.json"), "w"), indent=1)
+
+
+def verify_manifest(ctx, commit):
+    """Kiểm tra bộ prep khớp với phiên hiện tại; không khớp thì DỪNG VÀ BÁO (không tự đổi thiết kế, không train lại)."""
+    p = os.path.join(ctx.prep_dir, "prep_manifest.json")
+    if not os.path.exists(p):
+        raise SystemExit(f"[fs{ctx.fs}/{ctx.exp}] không có prep_manifest.json trong {ctx.prep_dir}: đây không phải output của stage prep.")
+    m = json.load(open(p))
+    bad = []
+    if m["split_seed"] != ctx.fs:
+        bad.append(f"split_seed {m['split_seed']} != {ctx.fs}")
+    if m["data_hash"] != data_hash(ctx):
+        bad.append("hash dữ liệu/split khác (nhãn hoặc F khác)")
+    if m["O_hash"] != file_hash(ctx.O_path):
+        bad.append("hash trọng số O khác")
+    if not C.DEV and not _commit_ok(m["commit"], commit):
+        bad.append(f"commit prep {m['commit']} != commit hiện tại {commit}")
+    if bad:
+        raise SystemExit(f"[fs{ctx.fs}/{ctx.exp}] prep không khớp phiên hiện tại: {'; '.join(bad)}. Dừng và báo (không tự chạy tiếp).")
+
+
+def bench_stage(env, ctx, method, commit):
+    """Mục 7b: đo trên GPU của phiên này, chỉ ở đầu notebook phương pháp. t_retrain_ref = 50 x thời gian 1 epoch train trên D trừ F (recipe của R),
+    t_rs_ref = 50 x thời gian 1 epoch train R_s (20% của D trừ F). Mọi tỉ số chi phí dùng hai số này (đo cùng GPU với T_unlearn)."""
+    from src.runs_v2 import subset_size
+    from src.train import train
+    path = os.path.join(env.out, f"bench_{method}.json")
+    if os.path.exists(path):
+        return json.load(open(path))
+    ids = ctx.split.D_r_ids
+    labels = ctx.data.train_label[__import__("torch").as_tensor(np.asarray(ids), device=ctx.device)].cpu().numpy()
+    rng = np.random.default_rng(np.random.SeedSequence([ctx.fs, 55]))
+    sub = np.sort(rng.choice(len(ids), size=subset_size(0.2, len(ids)), replace=False))
+    def one_epoch(ii, ll, bs, lr):                                                          # noqa: E306
+        ts = []
+        for _ in range(2):                                                                  # lần 1 là khởi động, lấy lần 2
+            _, lg = train(ctx.data, ii, ll, 0, bs, 1, lr, ctx.device, verbose=False, tag="bench")[:2]
+            ts.append(float(lg["train_seconds"]))
+        return ts[-1]
+    t_main = one_epoch(ids, labels, 512, 0.2)
+    t_rs = one_epoch(np.asarray(ids)[sub], labels[sub], 128, 0.05)
+    nominal = 50
+    b = dict(t_retrain_ref=nominal * t_main, t_rs_ref=nominal * t_rs, t_epoch_main=t_main, t_epoch_rs=t_rs, epochs_nominal=nominal,
+             n_main=int(len(ids)), n_rs=int(len(sub)), gpu_name=gpu_name(ctx.device), commit=commit, dev=C.DEV)
+    json.dump(b, open(path, "w"), indent=1)
+    print(f"[bench {method}] 1 epoch D\\F: {t_main:.1f}s -> t_retrain_ref = {b['t_retrain_ref'] / 60:.1f} phút; 1 epoch R_s: {t_rs:.1f}s -> "
+          f"t_rs_ref = {b['t_rs_ref'] / 60:.1f} phút (GPU {b['gpu_name']})", flush=True)
+    return b
 
 
 def record_stop(env, out, fs, ds, e, why):
@@ -520,83 +580,87 @@ def record_stop(env, out, fs, ds, e, why):
 
 
 # ============================================================================
-# Optuna (mục 3c)
+# Hparams (mục 3c, 3d): nạp file đã chốt hoặc chạy Optuna (không dùng R)
 # ============================================================================
-def load_frozen(out, hp_path):
-    """Nạp hparams.json đã đóng băng -> (hp_all, t_star). Nếu file được ghi trước khi có T* thì suy T* từ tune_result_<method>.json
-    (trung vị best_step của bộ được chọn trên 3 seed chạy lại) và ghi lại vào hparams.json TRƯỚC khi chạy bất kỳ chiến lược chọn nào."""
-    from src.tune_v3 import derive_t_star
-    j = json.load(open(hp_path))
-    ts = j.get("t_star")
-    if not ts:
-        ts = {}
-        for m in C.V3_METHODS:
-            p = os.path.join(out, f"tune_result_{m}.json")
-            ts[m] = derive_t_star(json.load(open(p))) if os.path.exists(p) else None
-        j.update(t_star=ts, t_star_derived_from="tune_result_<method>.json (trung vị best_step trên 3 seed chạy lại)",
-                 milestones=list(C.V3_MILESTONES), tmax_factor=C.V3_TMAX_FACTOR)
-        j.pop("p2_margin", None)
-        j.pop("deltas", None)
-        bad = [m for m in C.V3_METHODS if not ts.get(m) or int(ts[m]) <= 0]
-        if bad:
-            raise SystemExit(f"hparams.json đã đóng băng nhưng không suy được T* của {bad} (thiếu tune_result_<method>.json hoặc best_steps). "
-                             "Chạy lại Optuna cho các phương pháp này hoặc ghi T* vào hparams.json (mục 5).")
-        json.dump(j, open(hp_path, "w"), indent=1, ensure_ascii=False)
-    bad = [m for m in C.V3_METHODS if not ts.get(m) or int(ts[m]) <= 0]
-    if bad:
-        raise SystemExit(f"T* không hợp lệ trong hparams.json cho {bad}")
-    return j["hp"], {m: int(ts[m]) for m in C.V3_METHODS}
+def hp_file(out, method):
+    return os.path.join(out, f"hparams_{method}.json")
 
 
-def optuna_step(env, reuse, commit):
-    """Trả (hp_all, t_star) đã đóng băng. Chỉ A, forget set 0. Raise OutOfTime nếu hết giờ (chạy tiếp được), TuningFailed nếu không tuning được."""
-    from src.tune_v3 import Tuner, derive_t_star, run_diagnostics, tune_method
-    hp_path = os.path.join(env.out, "hparams.json")
-    if os.path.exists(hp_path) and json.load(open(hp_path)).get("frozen"):
-        print("hparams.json đã đóng băng: bỏ qua Optuna")
-        return load_frozen(env.out, hp_path)
-    banner("Optuna (A, forget set 0, ALL, seed 0): tuning theo Avg Gap tới R trên F_cal, tune_retain_idx, tune_test_idx")
-    ctx = prepare_dataset(env, 0, "A", reuse, commit, only_O=False)
+def install_frozen_file(path, out, method):
+    """Nạp bộ hparams đã chốt cho `method` -> <out>/hparams_<method>.json (frozen). Chấp nhận: file theo phương pháp {hp: {...}, t_star | T_star: n}
+    hoặc file nhiều phương pháp {hp: {method: {...}}, t_star | T_star: {method: n}}. Thiếu hoặc T* không hợp lệ thì dừng và báo, không đoán.
+    Nếu <out>/hparams_<method>.json đã có thì giữ nguyên (chạy tiếp nhất quán)."""
+    dst = hp_file(out, method)
+    if os.path.exists(dst):
+        print(f"{dst} đã có: giữ nguyên (không ghi đè bằng {os.path.basename(path)})")
+        return dst
+    j = json.load(open(path))
+    hp = j.get("hp", j)
+    ts = next((j[k] for k in ("T_star", "t_star") if k in j), None)
+    if isinstance(hp, dict) and method in hp and isinstance(hp[method], dict):
+        hp = hp[method]
+    if isinstance(ts, dict):
+        ts = ts.get(method)
+    if not isinstance(hp, dict) or not hp or not ts or int(ts) <= 0:
+        raise SystemExit(f"{path}: không đọc được hparams và T* của {method} (khóa có: {sorted(j)}; hp = {type(hp).__name__}, T* = {ts}).")
+    os.makedirs(out, exist_ok=True)
+    json.dump(dict(method=method, hp=hp, t_star=int(ts), milestones=list(C.V3_MILESTONES), tmax_factor=C.V3_TMAX_FACTOR, frozen=True,
+                   source=f"{os.path.basename(path)} (nạp sẵn, không chạy Optuna)"), open(dst, "w"), indent=1, ensure_ascii=False)
+    print(f"đã nạp {path} -> {dst}; T* = {int(ts)}")
+    return dst
+
+
+def load_hparams(out, method):
+    j = json.load(open(hp_file(out, method)))
+    hp, ts = j["hp"], j.get("t_star")
+    if not ts or int(ts) <= 0:
+        raise SystemExit(f"{hp_file(out, method)}: T* không hợp lệ ({ts})")
+    return hp, int(ts)
+
+
+def optuna_method(env, method, reuse, commit):
+    """Optuna cho một phương pháp (A, forget set 0, ALL, seed 0), không dùng R. Ghi hparams_<method>.json. Raise OutOfTime nếu hết giờ,
+    TuningFailed nếu không tuning được."""
+    from src.tune_v3 import Tuner, append_verify_diag, derive_t_star, run_diagnostics, tune_method
+    from src.train import get_commit
+    if 0 not in env.forget_sets or "A" not in env.datasets:
+        raise SystemExit(f"Chưa có {hp_file(env.out, method)} và không có --hparams-file: Optuna cần forget set 0 và dataset A "
+                         "trong --forget-sets và --datasets.")
+    banner(f"Optuna {method} (A, forget set 0, ALL, seed 0): J không dùng R (F_cal, tune_retain_idx, tune_test_idx)")
+    ctx = make_ctx(env, 0, "A")
+    verify_manifest(ctx, commit)
     run_diagnostics(ctx, env.out)
     tuner = Tuner(ctx, env.out, dev_steps=env.dev_steps)
-    print(f"  Avg Gap tới R của O = {tuner.avg_gap_O:.4f}; UA_O={tuner.ua_O:.4f}, RA_O={tuner.ra_O:.4f}, TA_O={tuner.ta_O:.4f}, MIA_O={tuner.mia_O:.4f}")
-    results = {}
-    for m in C.V3_METHODS:
-        env.budget.before("optuna_" + m)
-        t0 = time.time()
-        r = tune_method(m, tuner, env.out, env.budget.remaining, dev_trials=env.dev_trials)
-        env.budget.after("optuna_" + m, time.time() - t0)
-        if r["status"] == "incomplete":
-            raise OutOfTime("optuna_" + m)
-        results[m] = r
-        print(f"  Optuna {m}: {r['status']}, {r['n_trials']} trial, Avg Gap bộ chọn (trung bình 3 seed) "
-              f"{r.get('value_mean', float('nan')):.4f} so với O {tuner.avg_gap_O:.4f} (giảm {r.get('gain_ratio', 0.0) * 100:.1f}%)", flush=True)
-    failed = {m: r for m, r in results.items() if r["status"] == "failed"}
-    if failed:
-        lines = ["# TUNING_FAILED", "", "Optuna không tuning được; dừng và báo, không tự chạy tiếp (mục 3c).", ""]
-        for m, r in failed.items():
-            lines += [f"- **{m}**: " + "; ".join(r["failure_reasons"]) + f". Bảng trial: `optuna_trials_{m}.csv`."]
-        open(os.path.join(env.out, "TUNING_FAILED.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
-        raise TuningFailed(", ".join(failed))
-    from src.train import get_commit
-    hp_all = {m: results[m]["hp"] for m in C.V3_METHODS}
-    t_star = {m: derive_t_star(results[m]) for m in C.V3_METHODS}
-    if any(not v or v <= 0 for v in t_star.values()):
-        raise SystemExit(f"T* không hợp lệ: {t_star}")
-    json.dump(dict(hp=hp_all, t_star=t_star, milestones=list(C.V3_MILESTONES), tmax_factor=C.V3_TMAX_FACTOR,
-                   frozen=True, source=HP_SOURCE, commit=get_commit(),
-                   gpu=gpu_name(ctx.device), tuned_on="A, forget set 0, ALL, seed 0",
-                   n_trials={m: results[m]["n_trials"] for m in results}, best_value={m: results[m]["best_value"] for m in results},
-                   value_mean={m: results[m]["value_mean"] for m in results}, value_std={m: results[m]["value_std"] for m in results},
-                   ckpt_max=C.V3_MAX_CKPT), open(hp_path, "w"), indent=1, ensure_ascii=False)
-    print("đã đóng băng hparams.json:", json.dumps(hp_all), "T* =", json.dumps(t_star))
-    return hp_all, {m: int(v) for m, v in t_star.items()}
+    print(f"  J của O = {tuner.j_O:.4f} (J1 {tuner.j1_O:.4f}, J2 {tuner.j2_O:.4f}); KL(R||O) trên F_cal = {tuner.kl0:.4f}; "
+          f"UA_O={tuner.ua_O:.4f}, RA_O={tuner.ra_O:.4f}, TA_O={tuner.ta_O:.4f}, MIA_O={tuner.mia_O:.4f}")
+    env.budget.before("optuna_" + method)
+    t0 = time.time()
+    r = tune_method(method, tuner, env.out, env.budget.remaining, dev_trials=env.dev_trials)
+    env.budget.after("optuna_" + method, time.time() - t0)
+    if r["status"] == "incomplete":
+        raise OutOfTime("optuna_" + method)
+    print(f"  Optuna {method}: {r['status']}, {r['n_trials']} trial, J bộ chọn (trung bình 3 seed) {r.get('value_mean', float('nan')):.4f} "
+          f"so với O {tuner.j_O:.4f} (giảm {r.get('gain_ratio', 0.0) * 100:.1f}%)", flush=True)
+    append_verify_diag(env.out, method, r)
+    if r["status"] == "failed":
+        open(os.path.join(env.out, f"TUNING_FAILED_{method}.md"), "w", encoding="utf-8").write(
+            f"# TUNING_FAILED ({method})\n\nOptuna không tuning được; dừng và báo, không tự chạy tiếp (mục 3c).\n\n- "
+            + "\n- ".join(r["failure_reasons"]) + f"\n\nBảng trial: `optuna_trials_{method}.csv`.\n")
+        raise TuningFailed(method)
+    t_star = derive_t_star(r)
+    if not t_star or t_star <= 0:
+        raise SystemExit(f"T* không hợp lệ cho {method}: {t_star}")
+    json.dump(dict(method=method, hp=r["hp"], t_star=int(t_star), milestones=list(C.V3_MILESTONES), tmax_factor=C.V3_TMAX_FACTOR,
+                   frozen=True, source=HP_SOURCE, commit=get_commit(), gpu=gpu_name(ctx.device), tuned_on="A, forget set 0, ALL, seed 0",
+                   n_trials=r["n_trials"], j_O=tuner.j_O, best_value=r["best_value"], value_mean=r["value_mean"], value_std=r["value_std"],
+                   verify=r.get("verify"), ckpt_max=C.V3_MAX_CKPT), open(hp_file(env.out, method), "w"), indent=1, ensure_ascii=False)
+    print(f"đã đóng băng {hp_file(env.out, method)}: T* = {t_star}")
 
 
 # ============================================================================
-# Preflight, RESUME, pipeline
+# Preflight, RESUME
 # ============================================================================
-def preflight(env):
+def preflight(env, methods):
     """Smoke 1 bước: mỗi phương pháp chạy 1 bước unlearn từ mô hình khởi tạo ngẫu nhiên; không giữ kết quả."""
     import tempfile
     import torch
@@ -611,75 +675,173 @@ def preflight(env):
     ctx.O_path = tmp
     mask = np.zeros(C.V2_N_F, bool)
     mask[:64] = True
-    for m in C.V3_METHODS:
+    for m in methods:
         r = run_unlearn(m, C.V3_HPARAMS[m], ctx, mask, 0, total_steps=1)
         assert r["logits_F"].shape == (2, C.V2_N_F, C.V2_NUM_CLASSES) and np.isfinite(r["logits_F"]).all(), m
         print(f"  {m}: ok")
 
 
-def write_resume(out, why, datasets, forget_sets, extras):
+def write_resume(out, why, stage, datasets, forget_sets, methods, extras):
     from src.evaluate_v3 import run_done
     lines = ["# RESUME", "", f"Dừng sạch vì: {why}. Bước đang chạy đã hoàn tất; kết quả đã ghi trong thư mục này.", "",
              "Cách tiếp tục: lưu output này thành Kaggle Dataset (Save Version, rồi Add Input) và chạy lại cùng lệnh với "
-             "`--reuse /kaggle/input/<tên>` (và cùng `--out`). Optuna chạy tiếp được nhờ storage sqlite (`optuna_*.db`). "
-             "Chỉ run có cùng commit (sạch), split, seed, siêu tham số và tập forget mới được dùng lại; run khác train lại.", "",
+             "`--resume-dir /kaggle/input/<tên>` (và cùng `--out`). Optuna chạy tiếp được nhờ storage sqlite (`optuna_*.db`). "
+             "Chỉ run có cùng commit (sạch), split, seed, siêu tham số, T* và tập forget mới được dùng lại; run khác train lại.", "",
              "Việc còn lại:"]
-    hp = os.path.join(out, "hparams.json")
-    if not (os.path.exists(hp) and json.load(open(hp)).get("frozen")):
-        lines.append("- Optuna chưa xong hoặc chưa đóng băng hparams.json")
     for fs in forget_sets:
         for ds in datasets:
             d = os.path.join(out, f"fs{fs}", ds)
-            for s in ("split", "scores"):
-                if not marked(d, s):
-                    lines.append(f"- [fs{fs}/{ds}] chưa xong bước `{s}`")
-            for m in C.V3_METHODS:
-                miss = [sid for sid in sum(strategy_ids(extras), []) if not run_done(os.path.join(out, f"fs{fs}"), ds, m, sid)]
+            if stage in ("prep", "all"):
+                for st in ("split", "scores"):
+                    if not marked(d, st):
+                        lines.append(f"- [fs{fs}/{ds}] chưa xong bước `{st}`")
+            for m in methods:
+                if stage == "prep":
+                    break
+                if not os.path.exists(hp_file(out, m)):
+                    lines.append(f"- [{m}] chưa có hparams_{m}.json (Optuna chưa xong hoặc chưa nạp file)")
+                miss = [sid for sid in sum(strategy_ids(m, ds, extras), []) if not run_done(os.path.join(out, f"fs{fs}"), ds, m, sid)]
                 if miss:
                     lines.append(f"- [fs{fs}/{ds}/{m}] thiếu {len(miss)} run unlearn: {', '.join(miss[:6])}{'...' if len(miss) > 6 else ''}")
     open(os.path.join(out, "RESUME.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
 
 
-FROZEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hparams_v3_frozen.json")
+# ============================================================================
+# Các stage
+# ============================================================================
+def safe_dataset(env, out, fs, ds, fn, state):
+    """Chạy fn cho một (forget set, dataset); lỗi toàn vẹn hoặc lỗi chạy thì ghi file và chạy tiếp phần còn lại."""
+    if (fs, ds) in state["skip"]:
+        return
+    try:
+        fn()
+    except OutOfTime:
+        raise
+    except (SystemExit, AssertionError) as e:
+        record_stop(env, out, fs, ds, e, "integrity")
+        state["stopped"].append(f"fs{fs}/{ds}")
+        state["skip"].add((fs, ds))
+    except Exception as e:
+        record_stop(env, out, fs, ds, e, "error")
+        state["failures"].append(f"fs{fs}/{ds}")
+        state["skip"].add((fs, ds))
 
 
-def install_frozen_file(path, out):
-    """Spec 3d: nạp bộ hparams đã chốt (không chạy lại Optuna). Chấp nhận `hp` = {phương pháp: {...}} (hoặc chính file là dict đó) và
-    `T_star` / `t_star` = {phương pháp: số bước}. Ghi <out>/hparams.json (frozen) nếu chưa có; nếu đã có thì giữ file đó để chạy tiếp
-    nhất quán. Thiếu phương pháp hoặc T* không hợp lệ thì dừng và báo, không đoán."""
-    j = json.load(open(path))
-    hp = j.get("hp", j)
-    ts = next((j[k] for k in ("T_star", "t_star") if k in j), None)
-    bad = [m for m in C.V3_METHODS if not isinstance(hp.get(m), dict)]
-    if bad or not isinstance(ts, dict) or any(not ts.get(m) or int(ts[m]) <= 0 for m in C.V3_METHODS):
-        raise SystemExit(f"{path}: không đọc được. Cần `hp` theo từng phương pháp {C.V3_METHODS} và `T_star` là dict phương pháp -> số bước "
-                         f"(có: khóa {sorted(j)}, thiếu hp của {bad}, T_star = {ts}).")
-    dst = os.path.join(out, "hparams.json")
-    if os.path.exists(dst):
-        print(f"{dst} đã có: giữ nguyên (không ghi đè bằng {os.path.basename(path)})")
-        return dst
-    os.makedirs(out, exist_ok=True)
-    json.dump(dict(hp={m: hp[m] for m in C.V3_METHODS}, t_star={m: int(ts[m]) for m in C.V3_METHODS},
-                   milestones=list(C.V3_MILESTONES), tmax_factor=C.V3_TMAX_FACTOR, frozen=True,
-                   source=f"{os.path.basename(path)} (spec 3d, không chạy lại Optuna)"), open(dst, "w"), indent=1, ensure_ascii=False)
-    print(f"đã nạp {path} -> {dst}; T* = {json.dumps({m: int(ts[m]) for m in C.V3_METHODS})}")
-    return dst
+def prep_stage(env, reuse, commit, state):
+    """nb0: split, train O, R, R2, R_s, scores, chọn top q%, reference, manifest."""
+    for fs in env.forget_sets:
+        for ds in env.datasets:
+            def one(fs=fs, ds=ds):
+                banner(f"prep: forget set {fs}, dataset {ds}")
+                ctx = prepare_dataset(env, fs, ds, reuse, commit)
+                if not marked(ctx.dir, "scores"):
+                    scores_stage(env, ctx)
+                    mark(ctx.dir, "scores")
+                write_manifest(ctx, commit)
+                mark(ctx.dir, "prep")
+            safe_dataset(env, env.out, fs, ds, one, state)
+
+
+def method_stage(env, method, hp_src, reuse, commit, state):
+    """nb1 đến nb3: kiểm tra prep, bench, hparams (nạp file hoặc Optuna), rồi mọi run của phương pháp."""
+    env.methods = [method]
+    for fs in env.forget_sets:
+        for ds in env.datasets:
+            def check(fs=fs, ds=ds):
+                verify_manifest(make_ctx(env, fs, ds), commit)
+            safe_dataset(env, env.out, fs, ds, check, state)
+    if len(state["skip"]) == len(env.forget_sets) * len(env.datasets):
+        return
+    first = next((fs, ds) for fs in env.forget_sets for ds in env.datasets if (fs, ds) not in state["skip"])
+    bench_stage(env, make_ctx(env, first[0], first[1]), method, commit)
+    if hp_src:
+        install_frozen_file(hp_src, env.out, method)
+    if not os.path.exists(hp_file(env.out, method)):
+        optuna_method(env, method, reuse, commit)
+    hp, env.t_star[method] = load_hparams(env.out, method)
+    print(f"T* của {method} (chốt trong {os.path.basename(hp_file(env.out, method))} trước mọi chiến lược chọn): {env.t_star[method]}", flush=True)
+    phases = (12, 3) if parse_extras(env.extras)[0] else (12,)
+    for phase in phases:
+        for fs in env.forget_sets:
+            for ds in env.datasets:
+                def one(fs=fs, ds=ds, phase=phase):
+                    banner(f"{method}: forget set {fs}, dataset {ds}, " + ("pha chính" if phase == 12 else "biến thể phụ"))
+                    ctx = make_ctx(env, fs, ds)
+                    unlearn_phase(env, ctx, method, hp, reuse_base(reuse, fs), commit, phase)
+                safe_dataset(env, env.out, fs, ds, one, state)
+
+
+def link_inputs(out, inputs, forget_sets, datasets):
+    """Gộp các thư mục input (prep và các phương pháp) vào <out>/fs<f>/<dataset>/ bằng liên kết: tệp tham chiếu từ prep, thư mục
+    unlearn/<phương pháp> từ từng input; sao chép các tệp phụ (hparams, bench, kết quả Optuna) sang <out>."""
+    n_link = 0
+    for inp in inputs:
+        if not os.path.isdir(inp):
+            raise SystemExit(f"--inputs: không có thư mục {inp}")
+        for fs in forget_sets:
+            for ds in datasets:
+                src = os.path.join(inp, f"fs{fs}", ds)
+                if not os.path.isdir(src):
+                    continue
+                dst = os.path.join(out, f"fs{fs}", ds)
+                os.makedirs(os.path.join(dst, "unlearn"), exist_ok=True)
+                for name in os.listdir(src):
+                    sp, dp = os.path.join(src, name), os.path.join(dst, name)
+                    if name == "unlearn":
+                        for m in os.listdir(sp):
+                            dm = os.path.join(dst, "unlearn", m)
+                            if not os.path.exists(dm):
+                                os.symlink(os.path.abspath(os.path.join(sp, m)), dm)
+                                n_link += 1
+                    elif name in ("reference.npz", "scores.csv", "selection.npz", "selection.json", "timing_ref.json", "mia_test_labels.npy",
+                                  "prep_manifest.json", "flags.json", "scores_meta.json") and not os.path.exists(dp):
+                        os.symlink(os.path.abspath(sp), dp)
+                        n_link += 1
+        for f in sorted(os.listdir(inp)):
+            if (f.startswith(("hparams_", "bench_", "tune_result_", "optuna_trials_", "tune_curve_", "TUNING_FAILED_")) or f == "diag.md") \
+                    and os.path.isfile(os.path.join(inp, f)) and not os.path.exists(os.path.join(out, f)):
+                shutil.copy2(os.path.join(inp, f), os.path.join(out, f))
+    print(f"report: đã gộp {len(inputs)} input ({n_link} liên kết)", flush=True)
+
+
+def report_stage(env, inputs, flags, status):
+    """nb4: đánh giá và báo cáo trên các input đã gộp."""
+    from src.evaluate_v3 import run_evaluation_v3
+    if inputs:
+        link_inputs(env.out, inputs, env.forget_sets, env.datasets)
+    for fs in env.forget_sets:
+        for ds in env.datasets:
+            p = os.path.join(env.out, f"fs{fs}", ds, "flags.json")
+            if os.path.exists(p):
+                flags += json.load(open(p))
+    if status != "xong":
+        flags.append(f"pipeline dừng sớm: {status}; kết quả chưa đủ")
+    res = run_evaluation_v3(env.out, datasets=env.datasets, forget_sets=env.forget_sets, flags=flags, extras=env.extras,
+                            n_boot=C.N_BOOT_SMOKE if C.DEV else None)
+    parts = [open(os.path.join(env.out, f"report_fs{fs}.md"), encoding="utf-8").read() for fs in env.forget_sets
+             if os.path.exists(os.path.join(env.out, f"report_fs{fs}.md"))]
+    open(os.path.join(env.out, "report.md"), "w", encoding="utf-8").write("\n\n".join(parts))
+    return res["invalid"]
 
 
 def main_pipeline(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exp", default="v3")
+    ap.add_argument("--stage", default="all", choices=("all", "prep", "method", "report"))
+    ap.add_argument("--method", default="", help="neggrad | scrub | salun (stage method; bỏ trống = cả ba khi --stage all)")
     ap.add_argument("--datasets", default="A,B")
-    ap.add_argument("--forget-sets", default=",".join(str(f) for f in C.V3_FORGET_SETS),
+    ap.add_argument("--forget-sets", "--forget-set", dest="forget_sets", default=",".join(str(f) for f in C.V3_FORGET_SETS),
                     help="split_seed của các forget set theo thứ tự ưu tiên (mục 8); mặc định 0,1,2")
     ap.add_argument("--out", default="/kaggle/working/v3")
-    ap.add_argument("--time-budget-hours", type=float, default=None)
-    ap.add_argument("--reuse", default="")
-    ap.add_argument("--hparams-file", default="", help="bộ hparams đã chốt kèm T_star (spec 3d); mặc định dùng hparams_v3_frozen.json "
-                                                       "cạnh run_v3.py nếu có, khi đó không chạy Optuna")
-    ap.add_argument("--extras", action="store_true", help="thêm chiến lược phụ top-m (không thuộc các run chính)")
+    ap.add_argument("--prep-dir", default="", help="stage method: thư mục output của stage prep (chỉ đọc)")
+    ap.add_argument("--inputs", default="", help="stage report: danh sách thư mục input, cách nhau bởi dấu phẩy (prep và các phương pháp)")
+    ap.add_argument("--time-budget-hours", type=float, default=11.0, help="mặc định 11 (mục 1); đặt thấp hơn giới hạn phiên của bạn")
+    ap.add_argument("--reuse", "--resume-dir", dest="reuse", default="", help="output của phiên trước để chạy tiếp")
+    ap.add_argument("--hparams-file", default="", help="bộ hparams đã chốt kèm T_star (mục 3d): file theo phương pháp hoặc nhiều phương pháp; "
+                                                       "mặc định dùng hparams_<method>.json hoặc hparams_v3_frozen.json cạnh run_v3.py nếu có")
     ap.add_argument("--same-epoch", action="store_true",
                     help="thêm biến thể phụ ALL cùng số epoch trên forget set (mục 5; không thuộc các run chính)")
+    ap.add_argument("--q-extra", action="store_true", help="thêm q = 80% cho B (trừ SCRUB), nếu còn giờ (mục 7)")
     ap.add_argument("--gpu-quota-hours", type=float, default=C.DEFAULT_GPU_QUOTA_HOURS)
     ap.add_argument("--dev-epochs", type=int, default=0, help="CHỈ MU_DEV: số epoch train")
     ap.add_argument("--dev-steps", type=int, default=0, help="CHỈ MU_DEV: số bước unlearn tối đa")
@@ -694,98 +856,78 @@ def main_pipeline(argv=None):
         print("!!! MU_DEV=1: dữ liệu giả, mạng hẹp, chỉ kiểm tra pipeline !!!")
         out = os.path.join(out, "dev")
     os.makedirs(out, exist_ok=True)
-    from run_v2 import get_device
+    methods = [m.strip() for m in a.method.split(",") if m.strip()] or list(C.V3_METHODS)
+    if a.stage == "method" and len(methods) != 1:
+        raise SystemExit("--stage method cần đúng một --method (neggrad | scrub | salun)")
+    if any(m not in C.V3_METHODS for m in methods):
+        raise SystemExit(f"--method phải thuộc {C.V3_METHODS}")
+    prep_dir = a.prep_dir or out
+    if C.DEV and a.prep_dir and os.path.basename(prep_dir.rstrip("/")) != "dev" and os.path.isdir(os.path.join(prep_dir, "dev")):
+        prep_dir = os.path.join(prep_dir, "dev")
+    if a.stage == "method" and not a.prep_dir:
+        raise SystemExit("--stage method cần --prep-dir (output của stage prep)")
     from src.train import get_commit
     commit = get_commit()
-    print(f"SMOKE = False (v3 chạy thật; chỉ preflight 1 bước ở đầu). commit = {commit}", flush=True)
-    extras = tuple(n for n, on in (("topm", a.extras), ("same_epoch", a.same_epoch)) if on)
-    env = SimpleNamespace(out=out, datasets=datasets, forget_sets=forget_sets, extras=extras, quota=a.gpu_quota_hours,
-                          method_secs={}, budget=Budget(a.time_budget_hours), t_star={}, fsenvs={},
-                          dev_steps=a.dev_steps or None, dev_epochs=a.dev_epochs or None, dev_trials=a.dev_trials or None,
-                          invalid_runs=[])
+    print(f"v3.1 stage = {a.stage}; SMOKE = False (chạy thật; chỉ preflight 1 bước ở đầu). commit = {commit}", flush=True)
+    extras = tuple(n for n, on in (("same_epoch", a.same_epoch), ("q80", a.q_extra)) if on)
+    env = SimpleNamespace(out=out, prep_out=prep_dir if a.stage == "method" else out, datasets=datasets, forget_sets=forget_sets,
+                          extras=extras, quota=a.gpu_quota_hours, method_secs={}, methods=methods,
+                          budget=Budget(a.time_budget_hours), t_star={}, fsenvs={}, dev_steps=a.dev_steps or None,
+                          dev_epochs=a.dev_epochs or None, dev_trials=a.dev_trials or None, invalid_runs=[])
+    inputs = [x.strip() for x in a.inputs.split(",") if x.strip()]
+    if a.stage == "report":
+        flags, status = [], "xong"
+        invalid_any = report_stage(env, inputs, flags, status)
+        banner(f"report v3.1: xong. INVALID (phương pháp có run NaN): {'có' if invalid_any else 'không'}")
+        return 1 if invalid_any else 0
+    from run_v2 import get_device
     get_device()
     import tests_v3
     tests_v3.run_all(device=None)
     reuse = a.reuse or None
     copy_optuna_state(reuse, out)
-    failures, stopped, flags, status = [], [], [], "xong"
-    first_cell = (forget_sets[0], datasets[0], C.V3_METHODS[0])
-    skip = set()
-    code = None
+    state = dict(skip=set(), stopped=[], failures=[])
+    flags, status, code = [], "xong", None
     try:
-        preflight(env)
-        frozen_src = a.hparams_file or (FROZEN_FILE if os.path.exists(FROZEN_FILE) else "")
-        if frozen_src:
-            install_frozen_file(frozen_src, out)
-        hp_all, env.t_star = optuna_step(env, reuse, commit)
-        print("T* (chốt trong hparams.json trước mọi chiến lược chọn):", json.dumps(env.t_star), flush=True)
-        phases = (12, 3) if extras else (12,)                   # mục 8: bước 2 (72 run, 126 nếu bật lại ORACLE và RAND); pha 3 chỉ cho biến thể phụ (--extras, --same-epoch)
-        for phase in phases:
-            for ds in datasets:
-                if (forget_sets[0], ds) in skip:
-                    continue
-                try:
-                    core_dataset(env, forget_sets[0], ds, hp_all, reuse, commit, first_cell, phase)
-                except OutOfTime:
-                    raise
-                except (SystemExit, AssertionError) as e:
-                    record_stop(env, out, forget_sets[0], ds, e, "integrity")
-                    stopped.append(f"fs{forget_sets[0]}/{ds}")
-                    skip.add((forget_sets[0], ds))
-                except Exception as e:
-                    record_stop(env, out, forget_sets[0], ds, e, "error")
-                    failures.append(f"fs{forget_sets[0]}/{ds}")
-                    skip.add((forget_sets[0], ds))
-        for fs in forget_sets[1:]:                              # bước 4: forget set thêm, dùng lại hparams.json
-            for ds in datasets:
-                if (fs, ds) in skip:
-                    continue
-                try:
-                    for phase in phases:
-                        core_dataset(env, fs, ds, hp_all, reuse, commit, first_cell, phase)
-                except OutOfTime:
-                    raise
-                except (SystemExit, AssertionError) as e:
-                    record_stop(env, out, fs, ds, e, "integrity")
-                    stopped.append(f"fs{fs}/{ds}")
-                    skip.add((fs, ds))
-                except Exception as e:
-                    record_stop(env, out, fs, ds, e, "error")
-                    failures.append(f"fs{fs}/{ds}")
-                    skip.add((fs, ds))
+        if a.stage in ("all", "prep"):
+            prep_stage(env, reuse, commit, state)
+        if a.stage in ("all", "method"):
+            preflight(env, methods)
+            for m in methods:
+                hp_src = a.hparams_file
+                if not hp_src:
+                    for cand in (os.path.join(os.path.dirname(os.path.abspath(__file__)), f"hparams_{m}.json"), FROZEN_FILE):
+                        if os.path.exists(cand):
+                            hp_src = cand
+                            break
+                method_stage(env, m, hp_src, reuse, commit, state)
     except OutOfTime as e:
         status = f"hết ngân sách thời gian ({a.time_budget_hours} giờ), không bắt đầu thêm bước `{e}`"
-        write_resume(out, status, datasets, forget_sets, extras)
+        write_resume(out, status, a.stage, datasets, forget_sets, methods, extras)
         print("\n" + status + ". Đã ghi RESUME.md.", flush=True)
     except TuningFailed as e:
-        status = f"Optuna không tuning được ({e}); xem TUNING_FAILED.md"
+        status = f"Optuna không tuning được ({e}); xem TUNING_FAILED_{e}.md"
         code = 2
         print("\n" + status, flush=True)
-    for fs in forget_sets:
-        for ds in datasets:
-            p = os.path.join(out, f"fs{fs}", ds, "flags.json")
-            if os.path.exists(p):
-                flags += json.load(open(p))
-    flags += [f"{x}: STOPPED (lỗi toàn vẹn dữ liệu), không có kết quả" for x in stopped]
-    flags += [f"{x}: lỗi khi chạy, kết quả không đầy đủ" for x in failures]
-    if status != "xong":
-        flags.append(f"pipeline dừng sớm: {status}; kết quả chưa đủ")
+    flags += [f"{x}: STOPPED (lỗi toàn vẹn dữ liệu), không có kết quả" for x in state["stopped"]]
+    flags += [f"{x}: lỗi khi chạy, kết quả không đầy đủ" for x in state["failures"]]
     invalid_any = False
-    try:
-        from src.evaluate_v3 import run_evaluation_v3
-        res = run_evaluation_v3(out, datasets=datasets, forget_sets=forget_sets, flags=flags,
-                                extras=extras, n_boot=C.N_BOOT_SMOKE if C.DEV else None)
-        invalid_any = res["invalid"]
-    except Exception:
-        open(os.path.join(out, "FAILED_eval.txt"), "w", encoding="utf-8").write(traceback.format_exc())
-        print("Đánh giá lỗi (thường do chưa đủ dữ liệu), xem FAILED_eval.txt", flush=True)
-        failures.append("eval")
+    if a.stage == "all":
+        try:
+            invalid_any = report_stage(env, [], flags, status)
+        except Exception:
+            open(os.path.join(out, "FAILED_eval.txt"), "w", encoding="utf-8").write(traceback.format_exc())
+            print("Đánh giá lỗi (thường do chưa đủ dữ liệu), xem FAILED_eval.txt", flush=True)
+            state["failures"].append("eval")
     invalid_any = invalid_any or bool(env.invalid_runs)
-    banner(f"pipeline v3: {status}. dừng toàn vẹn: {stopped or 'không'}; INVALID (phương pháp có run NaN): "
-           f"{'có' if invalid_any else 'không'}; lỗi: {'có' if (failures or invalid_any) else 'không'}")
+    banner(f"pipeline v3.1 ({a.stage}): {status}. dừng toàn vẹn: {state['stopped'] or 'không'}; INVALID (phương pháp có run NaN): "
+           f"{'có' if invalid_any else 'không'}; lỗi: {'có' if (state['failures'] or invalid_any) else 'không'}")
     if code is not None:
         return code
-    return 1 if (failures or invalid_any) else 0
+    return 1 if (state["failures"] or invalid_any) else 0
+
+
+FROZEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hparams_v3_frozen.json")
 
 
 if __name__ == "__main__":

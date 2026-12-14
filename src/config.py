@@ -102,18 +102,25 @@ V3_METHODS = ("neggrad", "scrub", "salun")
 V3_NEED_TAU = 0.5                       # nhãn đáp án "cần quên": s_main >= 0.5
 V3_RS_VARIANT = "rand_f0.2"             # R_s của v2 dùng để chọn: rand, f = 0.2
 V3_SEEDS = (0, 1, 2)
-V3_TOPM = (100, 200)                    # phụ: chọn theo hạng cố định top-m (chỉ khi --extras)
+# v3.1 mục 2: chọn top q% của F theo điểm (không còn ngưỡng θ hiệu chuẩn bằng R). n = ceil(q * |F|).
+V3_Q_LIST = (0.2, 0.4, 0.6)             # quét q
+V3_Q_MAIN = 0.4                         # q chính (tiêu chí P1-P3 ở q này), chốt trước khi chạy
+V3_Q_B_EXTRA = (0.8,)                   # thêm cho B nếu còn giờ (cờ --q-extra)
+V3_Q_SCRUB_B = (0.4,)                   # SCRUB trên B chỉ chạy q chính (mục 7)
 V3_RETAIN_EVAL_N = 1000 if DEV else 10000   # DEV: nhỏ để kiểm tra nhanh
 V3_MAX_CKPT = 60                        # tối đa 60 checkpoint (chưa kể điểm xuất phát U = O); lịch: schedule_v3.ckpt_schedule()
 # Mục 5 (ngân sách bước cố định): mọi chiến lược trong cùng (dataset, phương pháp) chạy đúng cùng số bước T_max = 1.5 T*,
 # không có điều kiện dừng nào theo TA hay retain (chỉ dừng khi loss NaN). T* = best_step của bộ hparams đã đóng băng.
 V3_MILESTONES = (0.25, 0.5, 0.75, 1.0, 1.5)   # mốc đánh giá, nhân với T*; làm tròn lên bội của V3_STEP_ROUND
-V3_MAIN_MILESTONE = 1.0                 # mốc chính: mọi tiêu chí P1-P4 và chi phí tính ở mốc này
+V3_MAIN_MILESTONE = 1.0                 # mốc 1.0 T*: so sánh phụ (cùng số bước) và tiêu chí chi phí P3 (mục 7b)
 V3_TMAX_FACTOR = max(V3_MILESTONES)     # T_max = 1.5 T*
 V3_STEP_ROUND = 5
-V3_INTERP_DELTAS = (1.0, 2.0, 3.0, 5.0)  # phân tích phụ: nội suy tại TA drop = delta (đo trên tune_test_idx)
+V3_INTERP_DELTAS = (1.0, 2.0, 3.0, 5.0)  # nội suy tại TA drop = delta (đo trên tune_test_idx)
+V3_DELTA_MAIN = 3.0                     # so sánh CHÍNH ở delta = 3 điểm (chốt trước); 1, 2, 5 là phụ và dùng cho độ vững
+V3_ROBUST_DELTAS = (2.0, 5.0)
+V3_ROBUST_QS = (0.2, 0.6)
 V3_P3_MIN = 0.5
-V3_CELLS_REQUIRED = 5                   # đạt P1, P2, P3 ở ít nhất 5 trong 6 ô
+V3_CELLS_REQUIRED = 5                   # đạt P1, P2, P3 ở ít nhất 5 trong 6 ô (ở delta chính, q chính)
 V3_MIA_MIN_N = 5
 V3_MIA_N = 500                          # mẫu test cố định và mẫu retain cố định để huấn luyện bộ phân loại MIA
 V3_COST_MAX = 0.30                      # trần chi phí: T_total / T_retrain
@@ -130,18 +137,27 @@ V3_HPARAMS = dict(
                retain_bs=128, max_steps=100),
 )
 
-# ---- Optuna (mục 3c)
+# ---- Optuna (mục 3c, v3.1): không dùng R. J = (J1 + J2) / 2 trên F_cal, tune_retain_idx, tune_test_idx.
 V3_TUNE_RETAIN_N = 5000                 # tune_retain_idx.npy: không giao retain_eval.npy
 V3_TUNE_TEST_N = 2000                   # tune_test_idx.npy: 2,000 mẫu của test CIFAR-100, bị loại khỏi TA báo cáo
-V3_TUNE_TA_DROP_HARD_LIMIT = 5.0        # chỉ xét checkpoint có TA giảm <= 5 điểm so với O
+V3_TUNE_TA_DROP_HARD_LIMIT = 3.0        # ràng buộc cứng: TA giảm <= 3 điểm trên tune_test_idx
+V3_TUNE_RA_DROP_HARD_LIMIT = 1.0        # ràng buộc cứng: RA giảm <= 1 điểm trên tune_retain_idx
 V3_TUNE_PRUNE_DROP = 15.0               # pruner chỉ cắt khi NaN hoặc TA giảm > 15 điểm
 V3_TUNE_TOP_K = 5                       # top-5 trial chạy lại 3 seed
 V3_TUNE_SEEDS = (0, 1, 2)
-V3_TUNE_MIN_GAIN_RATIO = 0.20           # bộ tốt nhất phải có Avg Gap thấp hơn của O ít nhất 20%
+V3_TUNE_MIN_GAIN_RATIO = 0.20           # bộ tốt nhất phải có J thấp hơn J của O ít nhất 20%
 V3_TUNE_NAN_MAX_FRAC = 0.5              # tỉ lệ trial NaN > 50% thì báo "không tuning được"
 V3_TUNE_STARTUP = 20                    # TPESampler n_startup_trials
 V3_TUNE_BOUNDARY = 0.05                 # tham số liên tục nằm trong 5% khoảng log gần biên thì coi là "sát biên"
-V3_OPTUNA = dict(neggrad=dict(n=300, minutes=60), scrub=dict(n=200, minutes=90), salun=dict(n=300, minutes=90))
+V3_TUNE_MIN_SPEARMAN = 0.3              # kiểm chứng: Spearman(J, KL(R||U)) < 0.3 thì gắn cờ
+V3_OPTUNA = dict(neggrad=dict(n=200, minutes=60), scrub=dict(n=150, minutes=90), salun=dict(n=200, minutes=60))
+# Khởi động nóng (mục 3c): cấu hình tốt của lần tuning theo R, enqueue vào đầu study (J được tính lại), cộng cấu hình mặc định REGUN.
+V3_WARM_START = dict(
+    neggrad=[dict(bn_mode="eval", lr=4.7e-4, momentum=0.9, clip_norm=0.47, forget_bs=32, max_steps=300),
+             dict(bn_mode="train", lr=3.3e-4, momentum=0.9, clip_norm=4.08, forget_bs=32, max_steps=300)],
+    salun=[dict(bn_mode="train", lr=3.8e-4, ratio=0.5, clip_norm=7.1, max_steps=100)],
+    scrub=[dict(bn_mode="train", lr=3.4e-5, alpha=0.1, gamma=0.99, T=2.0, clip_norm=7.4, max_iters=300)],
+)
 V3_BUDGET_MIN_REMAINING_MIN = 30        # còn dưới 30 phút ngân sách thì không bắt đầu bước mới
 V3_FORGET_SETS = (0, 1, 2)              # split_seed của forget set; lịch ở mục 8
 V3_SEED_OFFSET = 100                    # seed train của forget set f = seed gốc + 100 * f
