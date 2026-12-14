@@ -607,9 +607,46 @@ def test_t_star():
     assert run_v3.run_plan(env3, ctx, "scrub", "ALL_k0", dict(max_iters=600))[0]["max_iters"] == 600
 
 
+def test_discover():
+    import run_v3
+    base = tempfile.mkdtemp()
+
+    def mk(path, *files):
+        os.makedirs(path, exist_ok=True)
+        for f in files:
+            open(os.path.join(path, f), "w").close()
+    # output notebook gắn làm input: <base>/<notebook>/<thư mục out>/fs0/A/...; Dataset: <base>/<dataset>/fs0/A/...
+    mk(os.path.join(base, "nb0-prep", "v3_prep", "fs0", "A"), "prep_manifest.json")
+    mk(os.path.join(base, "v3-neggrad", "fs0", "A", "unlearn", "neggrad"))
+    mk(os.path.join(base, "nb2", "v3_salun", "fs0", "A", "unlearn", "salun"))
+    roots = run_v3.find_fs_roots(base)
+    assert set(roots) == {os.path.join(base, "nb0-prep", "v3_prep"), os.path.join(base, "v3-neggrad"), os.path.join(base, "nb2", "v3_salun")}
+    assert run_v3.resolve_prep_dir("auto", [0], ["A", "B"], base) == os.path.join(base, "nb0-prep", "v3_prep")
+    assert run_v3.resolve_prep_dir("/không/tồn/tại", [0], ["A"], base) == os.path.join(base, "nb0-prep", "v3_prep")
+    assert run_v3.resolve_prep_dir(base, [0], ["A"], base) == base, "đường dẫn tồn tại thì dùng đúng đường dẫn đó"
+    assert len(run_v3.resolve_inputs("auto", base)) == 3 and run_v3.resolve_inputs("a, b", base) == ["a", "b"]
+    # nhiều thư mục prep (mỗi forget set một notebook): gộp bằng liên kết
+    mk(os.path.join(base, "nb0-prep-fs1", "out", "fs1", "A"), "prep_manifest.json")
+    work = os.path.join(tempfile.mkdtemp(), "merged")
+    merged = run_v3.resolve_prep_dir("auto", [0, 1], ["A"], base, work)
+    assert merged == work and os.path.isdir(os.path.join(work, "fs0", "A")) and os.path.isdir(os.path.join(work, "fs1", "A"))
+    try:
+        run_v3.resolve_prep_dir("auto", [0], ["A"], os.path.join(base, "rong"))
+    except SystemExit as e:
+        assert "prep_manifest.json" in str(e)
+    else:
+        raise AssertionError("không có prep thì phải dừng và báo")
+    try:
+        run_v3.resolve_inputs("auto", os.path.join(base, "rong"))
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("không có input thì phải dừng và báo")
+
+
 NO_GPU_TESTS = [test_strategies, test_selection, test_metrics, test_mia_efficacy, test_points, test_family_stats_and_cost,
                 test_criteria, test_robustness, test_fixed_indices, test_budget, test_invalid_runs, test_tune_helpers, test_tune_verify,
-                test_t_star]
+                test_t_star, test_discover]
 TORCH_TESTS = [test_schedule_and_steps]
 
 

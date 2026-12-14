@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -771,6 +772,65 @@ def method_stage(env, method, hp_src, reuse, commit, state):
                 safe_dataset(env, env.out, fs, ds, one, state)
 
 
+def find_fs_roots(base="/kaggle/input", max_depth=7):
+    """{thư mục gốc: {fs0, fs1, ...}} cho mọi thư mục dưới `base` có chứa thư mục con fs<k>. Dùng được cho cả Kaggle Dataset
+    (/kaggle/input/<dataset>/fs0/...) lẫn output của notebook gắn làm input (/kaggle/input/<notebook>/<thư mục out>/fs0/...)."""
+    roots = {}
+    if not os.path.isdir(base):
+        return roots
+    for dp, dn, _ in os.walk(base):
+        if dp[len(base):].count(os.sep) >= max_depth:
+            dn[:] = []
+            continue
+        for d in dn:
+            if re.fullmatch(r"fs\d+", d):
+                roots.setdefault(dp, set()).add(d)
+    return roots
+
+
+def _listing(base):
+    try:
+        return "; ".join(sorted(os.listdir(base))[:20]) or "(trống)"
+    except OSError:
+        return "(không có thư mục)"
+
+
+def resolve_prep_dir(arg, forget_sets, datasets, base="/kaggle/input", work="/kaggle/working/_prep_merged"):
+    """--prep-dir: đường dẫn tường minh (nếu có) hoặc `auto` / không tồn tại: tự tìm output của stage prep (có prep_manifest.json) dưới
+    /kaggle/input. Nhiều thư mục (ví dụ mỗi forget set một notebook) thì gộp bằng liên kết vào `work`."""
+    if arg and arg != "auto" and os.path.isdir(arg):
+        return arg
+    cands = [r for r, fss in find_fs_roots(base).items()
+             if any(os.path.exists(os.path.join(r, f, d, "prep_manifest.json")) for f in fss for d in datasets)]
+    if not cands:
+        raise SystemExit(f"Không tìm thấy output của stage prep (prep_manifest.json) dưới {base}. Add Input: Notebook Output của nb0 (hoặc "
+                         f"Dataset đã tạo từ nó). Hiện có trong {base}: {_listing(base)}. Hoặc truyền --prep-dir <đường dẫn>.")
+    cands = sorted(cands)
+    if len(cands) == 1:
+        print(f"prep-dir tự tìm: {cands[0]}", flush=True)
+        return cands[0]
+    os.makedirs(work, exist_ok=True)
+    for r in cands:
+        for f in sorted(find_fs_roots(r, 1).get(r, [])):
+            dst = os.path.join(work, f)
+            if not os.path.exists(dst):
+                os.symlink(os.path.abspath(os.path.join(r, f)), dst)
+    print(f"prep-dir tự tìm: gộp {len(cands)} thư mục vào {work}: {cands}", flush=True)
+    return work
+
+
+def resolve_inputs(arg, base="/kaggle/input"):
+    """--inputs: danh sách phân cách bởi dấu phẩy, hoặc `auto`: mọi thư mục dưới /kaggle/input có chứa fs<k> (prep và các phương pháp)."""
+    if arg and arg != "auto":
+        return [x.strip() for x in arg.split(",") if x.strip()]
+    roots = sorted(find_fs_roots(base))
+    if not roots:
+        raise SystemExit(f"--inputs auto: không thấy thư mục fs<k> nào dưới {base}. Add Input các notebook output (hoặc Dataset) của nb0 đến nb3. "
+                         f"Hiện có trong {base}: {_listing(base)}.")
+    print(f"inputs tự tìm: {roots}", flush=True)
+    return roots
+
+
 def link_inputs(out, inputs, forget_sets, datasets):
     """Gộp các thư mục input (prep và các phương pháp) vào <out>/fs<f>/<dataset>/ bằng liên kết: tệp tham chiếu từ prep, thư mục
     unlearn/<phương pháp> từ từng input; sao chép các tệp phụ (hparams, bench, kết quả Optuna) sang <out>."""
@@ -833,8 +893,8 @@ def main_pipeline(argv=None):
     ap.add_argument("--forget-sets", "--forget-set", dest="forget_sets", default=",".join(str(f) for f in C.V3_FORGET_SETS),
                     help="split_seed của các forget set theo thứ tự ưu tiên (mục 8); mặc định 0,1,2")
     ap.add_argument("--out", default="/kaggle/working/v3")
-    ap.add_argument("--prep-dir", default="", help="stage method: thư mục output của stage prep (chỉ đọc)")
-    ap.add_argument("--inputs", default="", help="stage report: danh sách thư mục input, cách nhau bởi dấu phẩy (prep và các phương pháp)")
+    ap.add_argument("--prep-dir", default="", help="stage method: thư mục output của stage prep (chỉ đọc); bỏ trống hoặc `auto` = tự tìm dưới /kaggle/input")
+    ap.add_argument("--inputs", default="", help="stage report: danh sách thư mục input, cách nhau bởi dấu phẩy (prep và các phương pháp), hoặc `auto` = tự tìm dưới /kaggle/input")
     ap.add_argument("--time-budget-hours", type=float, default=11.0, help="mặc định 11 (mục 1); đặt thấp hơn giới hạn phiên của bạn")
     ap.add_argument("--reuse", "--resume-dir", dest="reuse", default="", help="output của phiên trước để chạy tiếp")
     ap.add_argument("--hparams-file", default="", help="bộ hparams đã chốt kèm T_star (mục 3d): file theo phương pháp hoặc nhiều phương pháp; "
@@ -864,8 +924,8 @@ def main_pipeline(argv=None):
     prep_dir = a.prep_dir or out
     if C.DEV and a.prep_dir and os.path.basename(prep_dir.rstrip("/")) != "dev" and os.path.isdir(os.path.join(prep_dir, "dev")):
         prep_dir = os.path.join(prep_dir, "dev")
-    if a.stage == "method" and not a.prep_dir:
-        raise SystemExit("--stage method cần --prep-dir (output của stage prep)")
+    if a.stage == "method":
+        prep_dir = resolve_prep_dir(prep_dir if a.prep_dir else "auto", forget_sets, datasets)
     from src.train import get_commit
     commit = get_commit()
     print(f"v3.1 stage = {a.stage}; SMOKE = False (chạy thật; chỉ preflight 1 bước ở đầu). commit = {commit}", flush=True)
@@ -874,7 +934,8 @@ def main_pipeline(argv=None):
                           extras=extras, quota=a.gpu_quota_hours, method_secs={}, methods=methods,
                           budget=Budget(a.time_budget_hours), t_star={}, fsenvs={}, dev_steps=a.dev_steps or None,
                           dev_epochs=a.dev_epochs or None, dev_trials=a.dev_trials or None, invalid_runs=[])
-    inputs = [x.strip() for x in a.inputs.split(",") if x.strip()]
+    inputs = resolve_inputs(a.inputs) if (a.stage == "report" and (a.inputs == "auto" or a.inputs)) else \
+        [x.strip() for x in a.inputs.split(",") if x.strip()]
     if a.stage == "report":
         flags, status = [], "xong"
         invalid_any = report_stage(env, inputs, flags, status)
