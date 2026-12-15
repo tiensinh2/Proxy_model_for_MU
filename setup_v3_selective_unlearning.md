@@ -202,7 +202,7 @@ Lưu ý: nhiều phương pháp unlearn chạy ít bước hơn retrain nhiều 
 | nb0_prep | O, R, R2 và R_s ×3 cho A và B, điểm số | khoảng 1.5–2 giờ |
 | nb1_neggrad | Optuna 60 phút + 78 run (A và B, mỗi run khoảng 24 s tới 1.5 T\* cộng đánh giá) | khoảng 2–2.5 giờ |
 | nb2_salun | Optuna 60 phút + 78 run SalUn (mỗi run khoảng 10 s tới 1.5 T\* cộng đánh giá) | khoảng 1.5–2 giờ |
-| nb3_scrub | Optuna 90 phút + 54 run (≈ 4 giờ nếu mỗi run ≈ 265 s) | khoảng 5–6 giờ |
+| nb3_scrub | Optuna 180 phút + 54 run (≈ 4 giờ nếu mỗi run ≈ 265 s) | khoảng 7–8 giờ |
 | nb4_report | gộp, nội suy, CI | CPU, dưới 30 phút |
 
 Thứ tự chạy: **nb0 trước**; nb1, nb2, nb3 chạy độc lập (phiên Kaggle khác nhau hoặc nối tiếp); nb4 cuối. Nếu phiên 11 giờ không đủ cho một notebook, dùng `RESUME.md` và `--resume-dir`.

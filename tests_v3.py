@@ -520,7 +520,7 @@ def test_tune_helpers():
     assert boundary_hits("salun", dict(lr=1e-4, clip_norm=1.0), SPACE) == {}
     nb = extend_bounds(SPACE, "neggrad", {"lr": "low", "clip_norm": "high"})
     assert nb["neggrad"]["lr"] == (1e-7, 1e-3) and nb["neggrad"]["clip_norm"] == (0.05, 50.0) and SPACE["neggrad"]["lr"] == (1e-6, 1e-3)
-    assert C.V3_OPTUNA == dict(neggrad=dict(n=200, minutes=60), scrub=dict(n=150, minutes=90), salun=dict(n=200, minutes=60))
+    assert C.V3_OPTUNA == dict(neggrad=dict(n=200, minutes=60), scrub=dict(n=150, minutes=180), salun=dict(n=200, minutes=60))
     assert (C.V3_TUNE_TA_DROP_HARD_LIMIT, C.V3_TUNE_RA_DROP_HARD_LIMIT) == (3.0, 1.0)
     for m, plist in C.V3_WARM_START.items():                   # mọi cấu hình khởi động nóng hợp lệ với không gian tìm kiếm
         for p in plist:
