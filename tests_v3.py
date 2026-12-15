@@ -644,9 +644,70 @@ def test_discover():
         raise AssertionError("không có input thì phải dừng và báo")
 
 
+def test_done_fallback_and_inventory():
+    from src.evaluate_v3 import inventory, run_done
+    root = tempfile.mkdtemp()
+    out = os.path.join(root, "out")
+    base = os.path.join(out, "fs0", "A", "unlearn", "neggrad")
+    d1, d2, d3 = (os.path.join(base, s) for s in ("ALL_k0", "ALL_k1", "ALL_k2"))
+    for d in (d1, d2, d3):
+        os.makedirs(d)
+    open(os.path.join(d1, "DONE"), "w").write("ok\n")                         # có DONE
+    for f in ("ckpts.npz", "log.json"):                                          # DONE bị mất (Kaggle bỏ file rỗng), nhưng đủ tệp kết quả
+        open(os.path.join(d2, f), "w").write("x")
+    open(os.path.join(d3, "ckpts.npz"), "w").write("x")                          # run dở: thiếu log.json
+    fs_root_ = os.path.join(out, "fs0")
+    assert run_done(fs_root_, "A", "neggrad", "ALL_k0") and run_done(fs_root_, "A", "neggrad", "ALL_k1")
+    assert not run_done(fs_root_, "A", "neggrad", "ALL_k2") and not run_done(fs_root_, "A", "neggrad", "ALL_k9")
+    lines = inventory(out, ["A", "B"], [0])
+    assert len(lines) == 2 and "THIẾU tệp tham chiếu" in lines[0] and "neggrad 2/39 (thư mục: 3)" in lines[0], lines[0]
+    assert "scrub 0/15" in lines[1], lines[1]
+    import run_v3
+    p = os.path.join(root, "mk")
+    os.makedirs(p)
+    run_v3.mark(p, "prep")
+    assert os.path.getsize(os.path.join(p, "DONE_prep")) > 0, "DONE không rỗng"
+    assert run_v3.dir_done(p, ("a",)) is False
+    open(os.path.join(p, "a"), "w").write("x")
+    assert run_v3.dir_done(p, ("a",)) is True
+
+
+def test_link_inputs():
+    import run_v3
+    root = tempfile.mkdtemp()
+
+    def mk_run(inp, sid, complete=True):
+        d = os.path.join(inp, "fs0", "A", "unlearn", "neggrad", sid)
+        os.makedirs(d)
+        open(os.path.join(d, "log.json"), "w").write("x")
+        if complete:
+            open(os.path.join(d, "ckpts.npz"), "w").write("x")
+        return d
+    prep, p1, p2 = (os.path.join(root, n) for n in ("prep", "part1", "part2"))
+    for f in ("reference.npz", "scores.csv", "selection.npz", "selection.json", "timing_ref.json", "mia_test_labels.npy", "prep_manifest.json"):
+        os.makedirs(os.path.join(prep, "fs0", "A"), exist_ok=True)
+        open(os.path.join(prep, "fs0", "A", f), "w").write("x")
+    open(os.path.join(p1, "hparams_neggrad.json"), "w") if os.makedirs(p1, exist_ok=True) is None else None
+    os.makedirs(os.path.join(prep, "fs0", "A", "unlearn", "neggrad", "ALL_k9"))                  # prep có sẵn một thư mục unlearn dở
+    d_old = mk_run(p1, "ALL_k0", complete=False)                                                  # phiên 1: ALL_k0 dở, ALL_k1 đủ
+    mk_run(p1, "ALL_k1")
+    d_new = mk_run(p2, "ALL_k0")                                                                  # phiên 2: ALL_k0 đủ, ALL_k2 đủ
+    mk_run(p2, "ALL_k2")
+    out = os.path.join(root, "out")
+    run_v3.link_inputs(out, [prep, p1, p2], [0], ["A"])
+    ud = os.path.join(out, "fs0", "A", "unlearn", "neggrad")
+    assert sorted(os.listdir(ud)) == ["ALL_k0", "ALL_k1", "ALL_k2", "ALL_k9"], os.listdir(ud)
+    assert os.path.realpath(os.path.join(ud, "ALL_k0")) == os.path.realpath(d_new), "run đủ thắng run dở"
+    assert os.path.exists(os.path.join(out, "fs0", "A", "reference.npz")) and os.path.exists(os.path.join(out, "hparams_neggrad.json"))
+    from src.evaluate_v3 import run_done
+    fsr = os.path.join(out, "fs0")
+    assert all(run_done(fsr, "A", "neggrad", s) for s in ("ALL_k0", "ALL_k1", "ALL_k2")) and not run_done(fsr, "A", "neggrad", "ALL_k9")
+    assert d_old
+
+
 NO_GPU_TESTS = [test_strategies, test_selection, test_metrics, test_mia_efficacy, test_points, test_family_stats_and_cost,
                 test_criteria, test_robustness, test_fixed_indices, test_budget, test_invalid_runs, test_tune_helpers, test_tune_verify,
-                test_t_star, test_discover]
+                test_t_star, test_discover, test_done_fallback_and_inventory, test_link_inputs]
 TORCH_TESTS = [test_schedule_and_steps]
 
 

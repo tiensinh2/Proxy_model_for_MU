@@ -195,7 +195,8 @@ def execute_run(spec, env, ctx):
             json.dump(log, fh, indent=1)
         if spec.run_id in C.MAIN_RUNS:
             torch.save(model.state_dict(), os.path.join(d, "model.pt"))
-        open(os.path.join(d, "DONE"), "w").close()
+        with open(os.path.join(d, "DONE"), "w") as fh:
+            fh.write("ok\n")                              # không rỗng: Kaggle có thể bỏ qua file rỗng khi tạo Dataset
     except Exception:
         with open(os.path.join(d, "FAILED.txt"), "w") as fh:
             fh.write(traceback.format_exc())

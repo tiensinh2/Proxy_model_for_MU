@@ -50,7 +50,32 @@ def run_path(root, exp, method, sid):
 
 
 def run_done(root, exp, method, sid):
-    return os.path.exists(os.path.join(run_path(root, exp, method, sid), "DONE"))
+    """Run đã xong: có file DONE, hoặc (khi DONE bị mất, ví dụ Kaggle bỏ qua file rỗng lúc tạo Dataset) có đủ ckpts.npz và log.json,
+    vì pipeline ghi hai file này trước DONE."""
+    d = run_path(root, exp, method, sid)
+    return os.path.exists(os.path.join(d, "DONE")) or (os.path.exists(os.path.join(d, "ckpts.npz")) and os.path.exists(os.path.join(d, "log.json")))
+
+
+def inventory(out, datasets, forget_sets, extras=False):
+    """Kiểm kê dữ liệu sẵn có (stage report): dòng mô tả mỗi (forget set, dataset): có tham chiếu và tập chọn không, mỗi phương pháp có bao nhiêu
+    thư mục run và bao nhiêu run đủ. Dùng để biết vì sao một ô không có dữ liệu."""
+    lines = []
+    for fs in forget_sets:
+        root = os.path.join(out, f"fs{fs}")
+        for exp in datasets:
+            d = os.path.join(root, exp)
+            miss = [f for f in ("reference.npz", "selection.npz", "scores.csv", "timing_ref.json", "selection.json", "mia_test_labels.npy")
+                    if not os.path.exists(os.path.join(d, f))]
+            parts = []
+            for m in METHODS:
+                sids = all_sids(m, exp, extras)
+                cd = cell_dir(root, exp, m)
+                n_dir = len(os.listdir(cd)) if os.path.isdir(cd) else 0
+                n_ok = sum(run_done(root, exp, m, s) for s in sids)
+                parts.append(f"{m} {n_ok}/{len(sids)} (thư mục: {n_dir})")
+            lines.append(f"[fs{fs}/{exp}] " + ("THIẾU tệp tham chiếu của prep: " + ", ".join(miss) + "; " if miss else "tham chiếu prep đủ; ")
+                         + "run đủ: " + ", ".join(parts))
+    return lines
 
 
 def load_run(root, exp, method, sid):
@@ -946,6 +971,12 @@ def run_evaluation_v3(out, datasets=("A", "B"), forget_sets=(0,), flags=None, ex
         make_figures(os.path.join(out, f"figures_fs{fs}"), cells, extras)
         write_report_md(os.path.join(out, f"report_fs{fs}.md"), exps, results, rows, robust, extras,
                         title=f"Report v3.1 (forget set {fs}): bảng đầy đủ")
+    if not any(d["results"] for d in per_fs.values()):
+        inv = inventory(out, datasets, forget_sets, extras)
+        flags.append("KHÔNG CÓ Ô NÀO CÓ DỮ LIỆU để đánh giá. Kiểm kê: " + " | ".join(inv))
+        print("\n!!! Không có ô nào có dữ liệu để đánh giá. Kiểm kê:\n  " + "\n  ".join(inv) + "\nKiểm tra: (1) input prep đã được gắn và có "
+              "reference.npz, selection.npz trong fs<k>/<dataset>/; (2) input của phương pháp có fs<k>/<dataset>/unlearn/<phương pháp>/<chiến lược>/ "
+              "với ckpts.npz và log.json; (3) cùng phiên bản code (tên chiến lược dạng s_rs_q40_k0 là của v3.1).", flush=True)
     pd.DataFrame(crit_all).to_csv(os.path.join(out, "criteria_v3.csv"), index=False)
     write_timing_csv(out, per_fs, extras, bench)
     write_runs_csv(out, per_fs, extras, bench)

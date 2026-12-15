@@ -79,11 +79,17 @@ class Ctx:
 
 
 def mark(d, name):
-    open(os.path.join(d, f"DONE_{name}"), "w").close()
+    with open(os.path.join(d, f"DONE_{name}"), "w") as fh:
+        fh.write("ok\n")                                  # không rỗng: Kaggle có thể bỏ qua file rỗng khi tạo Dataset
 
 
 def marked(d, name):
     return os.path.exists(os.path.join(d, f"DONE_{name}"))
+
+
+def dir_done(d, files):
+    """Thư mục run đã xong: có DONE, hoặc có đủ các tệp kết quả (khi DONE bị mất lúc chuyển qua Dataset)."""
+    return os.path.exists(os.path.join(d, "DONE")) or all(os.path.exists(os.path.join(d, f)) for f in files)
 
 
 def gpu_name(device):
@@ -209,7 +215,7 @@ def try_reuse_train(rbase, d, exp, spec, split, n_expected, commit, seed_offset)
     src = os.path.join(rbase, exp)
     rd = os.path.join(src, "runs", spec.run_id)
     dst = os.path.join(d, "runs", spec.run_id)
-    if os.path.exists(os.path.join(dst, "DONE")) or not os.path.exists(os.path.join(rd, "DONE")):
+    if os.path.exists(os.path.join(dst, "DONE")) or not dir_done(rd, ("log.json", "model.pt")):
         return False
     try:
         lg = json.load(open(os.path.join(rd, "log.json")))
@@ -232,7 +238,7 @@ def try_reuse_unlearn(rbase, d, exp, method, sid, mask, hp, commit, t_star=None,
         return False
     rd = os.path.join(rbase, exp, "unlearn", method, sid)
     dst = os.path.join(d, "unlearn", method, sid)
-    if os.path.exists(os.path.join(dst, "DONE")) or not os.path.exists(os.path.join(rd, "DONE")):
+    if os.path.exists(os.path.join(dst, "DONE")) or not dir_done(rd, ("log.json", "ckpts.npz")):
         return False
     try:
         lg = json.load(open(os.path.join(rd, "log.json")))
@@ -427,7 +433,8 @@ def execute_unlearn(env, ctx, method, sid, hp, masks, rbase, commit):
                        t_star=t_star, milestones=ms, total_steps=total, step_scale=scale, unlearn_seed=seed_of(sid),
                        stop_reason=res["stop_reason"], n_ckpt=len(res["steps"]) - 1, commit=get_commit(), dev=C.DEV,
                        gpu=gpu_name(ctx.device), extra=res["extra"]), open(os.path.join(d, "log.json"), "w"), indent=1)
-        open(os.path.join(d, "DONE"), "w").close()
+        with open(os.path.join(d, "DONE"), "w") as fh:
+            fh.write("ok\n")
     except Exception:
         open(os.path.join(d, "FAILED.txt"), "w").write(traceback.format_exc())
         print(f"run {sid} LỖI, xem {d}/FAILED.txt")
@@ -848,10 +855,17 @@ def link_inputs(out, inputs, forget_sets, datasets):
                 for name in os.listdir(src):
                     sp, dp = os.path.join(src, name), os.path.join(dst, name)
                     if name == "unlearn":
-                        for m in os.listdir(sp):
-                            dm = os.path.join(dst, "unlearn", m)
-                            if not os.path.exists(dm):
-                                os.symlink(os.path.abspath(os.path.join(sp, m)), dm)
+                        for m in os.listdir(sp):                          # gộp theo từng run: một phương pháp có thể nằm ở nhiều input
+                            dm = os.path.join(dst, "unlearn", m)          # (ví dụ phiên chạy tiếp), run nào đủ thì dùng run đó
+                            os.makedirs(dm, exist_ok=True)
+                            for sid in os.listdir(os.path.join(sp, m)):
+                                rs, rl = os.path.join(sp, m, sid), os.path.join(dm, sid)
+                                files = ("ckpts.npz", "log.json")
+                                if os.path.lexists(rl):
+                                    if dir_done(rl, files) or not dir_done(rs, files):
+                                        continue
+                                    os.remove(rl)
+                                os.symlink(os.path.abspath(rs), rl)
                                 n_link += 1
                     elif name in ("reference.npz", "scores.csv", "selection.npz", "selection.json", "timing_ref.json", "mia_test_labels.npy",
                                   "prep_manifest.json", "flags.json", "scores_meta.json") and not os.path.exists(dp):
@@ -876,6 +890,8 @@ def report_stage(env, inputs, flags, status):
                 flags += json.load(open(p))
     if status != "xong":
         flags.append(f"pipeline dừng sớm: {status}; kết quả chưa đủ")
+    from src.evaluate_v3 import inventory
+    print("Kiểm kê dữ liệu cho report:\n  " + "\n  ".join(inventory(env.out, env.datasets, env.forget_sets, env.extras)), flush=True)
     res = run_evaluation_v3(env.out, datasets=env.datasets, forget_sets=env.forget_sets, flags=flags, extras=env.extras,
                             n_boot=C.N_BOOT_SMOKE if C.DEV else None)
     parts = [open(os.path.join(env.out, f"report_fs{fs}.md"), encoding="utf-8").read() for fs in env.forget_sets
