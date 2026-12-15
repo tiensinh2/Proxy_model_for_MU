@@ -705,9 +705,23 @@ def test_link_inputs():
     assert d_old
 
 
+def test_method_status():
+    import run_v3
+    out = tempfile.mkdtemp()
+    d = os.path.join(out, "fs0", "A", "unlearn", "scrub", "ALL_k0")
+    os.makedirs(d)
+    open(os.path.join(d, "FAILED.txt"), "w").write("Traceback...\nKeyError: 'retain_bs'\n")
+    open(os.path.join(out, "FAILED_fs0_A.txt"), "w").write("error: KeyError: 'retain_bs'\n")
+    open(os.path.join(out, "RESUME.md"), "w").write("# RESUME\n\nDừng sạch vì: hết giờ\n")
+    run_v3.method_status(out, ["scrub"], ["A", "B"], [0], ())
+    t = open(os.path.join(out, "STATUS_scrub.md"), encoding="utf-8").read()
+    assert "CHƯA CÓ" in t and "run đủ 0/39" in t and "run đủ 0/15" in t and "có ckpts.npz 0" in t
+    assert "FAILED_fs0_A.txt" in t and "RESUME.md" in t and "ALL_k0/FAILED.txt" in t and "retain_bs" in t
+
+
 NO_GPU_TESTS = [test_strategies, test_selection, test_metrics, test_mia_efficacy, test_points, test_family_stats_and_cost,
                 test_criteria, test_robustness, test_fixed_indices, test_budget, test_invalid_runs, test_tune_helpers, test_tune_verify,
-                test_t_star, test_discover, test_done_fallback_and_inventory, test_link_inputs]
+                test_t_star, test_discover, test_done_fallback_and_inventory, test_link_inputs, test_method_status]
 TORCH_TESTS = [test_schedule_and_steps]
 
 

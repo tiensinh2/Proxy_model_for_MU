@@ -900,6 +900,35 @@ def report_stage(env, inputs, flags, status):
     return res["invalid"]
 
 
+def method_status(out, methods, datasets, forget_sets, extras):
+    """STATUS_<method>.md (và in ra log): mỗi (forget set, dataset) đã có bao nhiêu run đủ so với yêu cầu, hparams và các tệp lỗi/dừng nếu có
+    (FAILED_*, STOPPED_*, TUNING_FAILED_*, RESUME.md, FAILED.txt trong thư mục run). Để biết ngay một phương pháp thiếu gì mà không phải mở từng thư mục."""
+    from src.evaluate_v3 import run_done
+    for m in methods:
+        L = [f"# STATUS {m}", ""]
+        L.append(f"- hparams_{m}.json: {'có' if os.path.exists(hp_file(out, m)) else 'CHƯA CÓ (Optuna chưa xong hoặc chưa nạp file)'}")
+        L.append(f"- bench_{m}.json: {'có' if os.path.exists(os.path.join(out, f'bench_{m}.json')) else 'chưa có'}")
+        for f in sorted(os.listdir(out)):
+            if f in ("RESUME.md",) or f.startswith(("TUNING_FAILED_", "FAILED_", "STOPPED_")):
+                first = open(os.path.join(out, f), encoding="utf-8").read().strip().split("\n")
+                L.append(f"- **{f}**: {' | '.join(x for x in first if x)[:300]}")
+        for fs in forget_sets:
+            root = os.path.join(out, f"fs{fs}")
+            for ds in datasets:
+                ids = sum(strategy_ids(m, ds, extras), [])
+                n_ok = sum(run_done(root, ds, m, sid) for sid in ids)
+                cd = os.path.join(root, ds, "unlearn", m)
+                dirs = os.listdir(cd) if os.path.isdir(cd) else []
+                n_npz = sum(os.path.exists(os.path.join(cd, d, "ckpts.npz")) for d in dirs)
+                L.append(f"- fs{fs}/{ds}: run đủ {n_ok}/{len(ids)}; thư mục run {len(dirs)}, có ckpts.npz {n_npz}")
+                for d in sorted(dirs):
+                    ff = os.path.join(cd, d, "FAILED.txt")
+                    if os.path.exists(ff):
+                        L.append(f"  - **{d}/FAILED.txt**: {open(ff, encoding='utf-8').read().strip().split(chr(10))[-1][:300]}")
+        open(os.path.join(out, f"STATUS_{m}.md"), "w", encoding="utf-8").write("\n".join(L) + "\n")
+        print("\n".join(L), flush=True)
+
+
 def main_pipeline(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exp", default="v3")
@@ -986,6 +1015,8 @@ def main_pipeline(argv=None):
         status = f"Optuna không tuning được ({e}); xem TUNING_FAILED_{e}.md"
         code = 2
         print("\n" + status, flush=True)
+    if a.stage in ("all", "method"):
+        method_status(out, methods, datasets, forget_sets, extras)
     flags += [f"{x}: STOPPED (lỗi toàn vẹn dữ liệu), không có kết quả" for x in state["stopped"]]
     flags += [f"{x}: lỗi khi chạy, kết quả không đầy đủ" for x in state["failures"]]
     invalid_any = False
