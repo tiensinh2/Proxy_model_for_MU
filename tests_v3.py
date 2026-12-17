@@ -719,9 +719,62 @@ def test_method_status():
     assert "FAILED_fs0_A.txt" in t and "RESUME.md" in t and "ALL_k0/FAILED.txt" in t and "retain_bs" in t
 
 
+def test_tune_exception_isolation():
+    import optuna
+    from src.tune_v3 import SPACE, optimize_study, trials_table
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    calls = []
+
+    def run_trial(method, hp, seed, trial=None):
+        calls.append(1)
+        if len(calls) % 2 == 0:
+            raise RuntimeError("CUDA out of memory (giả)")
+        return dict(value=0.1, best_step=5, kl=2.0, nan=False, stop="max_steps", seconds=0.01,
+                    at_best=dict(j1=0.1, j2=0.1, test_drop=1.0, ra_drop=0.5, avg_gap=0.1, ua=0.5, mia=0.5))
+    tuner = SimpleNamespace(j_O=0.3, run_trial=run_trial)
+    out = tempfile.mkdtemp()
+    study, complete, spent = optimize_study(optuna, "neggrad", tuner, out, "neggrad", SPACE, 6, 60, 60, 0)
+    states = [t.state.name for t in study.trials]
+    assert len(study.trials) == 6 and states.count("COMPLETE") == 6, states            # lỗi trong trial không làm dừng study
+    errs = [t for t in study.trials if t.user_attrs.get("error")]
+    assert len(errs) == 3 and all(t.user_attrs["nan"] and t.value == 0.3 for t in errs), "lỗi tính như trial NaN, giá trị = J của O"
+    assert "CUDA out of memory" in errs[0].user_attrs["error"]
+    tab = trials_table(study)
+    assert all("error" in r for r in tab) and sum(1 for r in tab if r["error"]) == 3
+
+
+def test_commit_relaxed():
+    import run_v3
+    old = C.DEV
+    C.DEV = False
+    try:
+        assert run_v3.check_commit("abc", "abc") == ([], []), "cùng commit: không có gì"
+        bad, warn = run_v3.check_commit("abc", "def")
+        assert bad == [] and "abc" in warn[0] and "def" in warn[0], "lệch commit mặc định chỉ cảnh báo"
+        bad, warn = run_v3.check_commit("abc", "def", strict=True)
+        assert len(bad) == 1 and warn == [], "--strict-commit: lệch là dừng"
+        assert run_v3.check_commit("abc+dirty", "abc+dirty")[1], "commit dirty không tính là khớp"
+    finally:
+        C.DEV = old
+    assert run_v3.check_commit("x", "y") == ([], []) if C.DEV else True
+
+
+def test_tuning_decision():
+    import run_v3
+    ok = dict(status="ok", hp={"lr": 1}, t_star=10)
+    bad = dict(status="failed", hp={"lr": 1}, t_star=750, failure_reasons=["Spearman = -0.344 < 0.3", "KL tệ hơn O"])
+    nohp = dict(status="failed", failure_reasons=["tỉ lệ NaN 0.9"])
+    assert run_v3.tuning_decision(ok, False) == ("ok", "") and run_v3.tuning_decision(ok, True)[0] == "ok"
+    assert run_v3.tuning_decision(bad, False) == ("failed", ""), "mặc định: dừng và báo (mục 3c)"
+    d, note = run_v3.tuning_decision(bad, True)
+    assert d == "accepted" and "Spearman = -0.344" in note and "KL tệ hơn O" in note and "người dùng" in note
+    assert run_v3.tuning_decision(nohp, True)[0] == "failed", "không có bộ hparams để dùng thì không chấp nhận được"
+    assert run_v3.tuning_decision(dict(bad, t_star=0), True)[0] == "failed"
+
+
 NO_GPU_TESTS = [test_strategies, test_selection, test_metrics, test_mia_efficacy, test_points, test_family_stats_and_cost,
                 test_criteria, test_robustness, test_fixed_indices, test_budget, test_invalid_runs, test_tune_helpers, test_tune_verify,
-                test_t_star, test_discover, test_done_fallback_and_inventory, test_link_inputs, test_method_status]
+                test_t_star, test_discover, test_done_fallback_and_inventory, test_link_inputs, test_method_status, test_tune_exception_isolation, test_commit_relaxed, test_tuning_decision]
 TORCH_TESTS = [test_schedule_and_steps]
 
 

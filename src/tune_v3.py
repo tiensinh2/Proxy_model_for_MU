@@ -362,7 +362,23 @@ def optimize_study(optuna, method, tuner, out, name, bounds, n_total, t_total, b
     def objective(trial):
         p = sample_params(method, trial, bounds)
         hp = build_hp(method, p)
-        r = tuner.run_trial(method, hp, 0, trial)
+        try:
+            r = tuner.run_trial(method, hp, 0, trial)
+        except optuna.TrialPruned:
+            raise
+        except Exception as e:                      # lỗi trong một trial (hết bộ nhớ GPU, lỗi số học...): ghi lại, coi như trial NaN, chạy tiếp
+            import traceback
+            trial.set_user_attr("nan", True)
+            trial.set_user_attr("stop", "error")
+            trial.set_user_attr("error", f"{type(e).__name__}: {e}"[:300])
+            print(f"  trial {trial.number} LỖI ({type(e).__name__}: {str(e)[:200]}); coi như NaN, chạy tiếp\n{traceback.format_exc()[-600:]}", flush=True)
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            return float(tuner.j_O)
         trial.set_user_attr("nan", bool(r["nan"]))
         trial.set_user_attr("best_step", int(r["best_step"]))
         trial.set_user_attr("kl_cal", float(r["kl"]))
@@ -390,7 +406,7 @@ def trials_table(study):
         r = dict(study=study.study_name, number=t.number, state=t.state.name, value=t.value,
                  nan=bool(t.user_attrs.get("nan", False)), best_step=t.user_attrs.get("best_step"),
                  kl_cal=t.user_attrs.get("kl_cal"), stop=t.user_attrs.get("stop"),
-                 seconds=t.user_attrs.get("seconds"),
+                 seconds=t.user_attrs.get("seconds"), error=t.user_attrs.get("error"),
                  **{k: t.user_attrs.get(k) for k in ("j1", "j2", "test_drop", "ra_drop", "avg_gap", "ua", "mia")})
         r.update({f"param_{k}": v for k, v in t.params.items()})
         rows.append(r)
@@ -519,6 +535,11 @@ def tune_method(method, tuner, out, budget_left_fn, dev_trials=None):
         reasons.append("không có bộ nào trong top-5 chạy đủ 3 seed mà không NaN")
     elif gain_ratio < C.V3_TUNE_MIN_GAIN_RATIO:
         reasons.append(f"bộ tốt nhất chỉ giảm J {gain_ratio * 100:.1f}% so với O (< {C.V3_TUNE_MIN_GAIN_RATIO * 100:.0f}%)")
+    errs = [t.user_attrs["error"] for st in studies for t in st.trials if t.user_attrs.get("error")]
+    if errs:
+        result["n_error_trials"] = len(errs)
+        result["error_examples"] = sorted(set(errs))[:3]
+        reasons.append(f"{len(errs)} trial lỗi ngoại lệ (tính như NaN), ví dụ: {result['error_examples'][0]}")
     if valid and result.get("verify", {}).get("flags"):
         reasons += [f"kiểm chứng sau tuning bị gắn cờ: {f}" for f in result["verify"]["flags"]]
     if valid and result.get("t_star", 0) <= 0:

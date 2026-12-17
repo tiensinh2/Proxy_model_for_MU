@@ -532,8 +532,19 @@ def write_manifest(ctx, commit):
               open(os.path.join(ctx.dir, "prep_manifest.json"), "w"), indent=1)
 
 
-def verify_manifest(ctx, commit):
-    """Kiểm tra bộ prep khớp với phiên hiện tại; không khớp thì DỪNG VÀ BÁO (không tự đổi thiết kế, không train lại)."""
+def check_commit(prep_commit, commit, strict=False):
+    """So commit của prep với commit hiện tại -> (lỗi chặn, cảnh báo). Mặc định (không strict) lệch commit chỉ là CẢNH BÁO được ghi vào
+    summary.md: mã train O, R, R2, R_s không đổi giữa các commit sau nb0 thì không cần chạy lại prep; dữ liệu, split và trọng số O vẫn
+    được kiểm bằng hash. `--strict-commit` khôi phục luật cũ (lệch là dừng)."""
+    if C.DEV or _commit_ok(prep_commit, commit):
+        return [], []
+    msg = f"commit prep {prep_commit} khác commit hiện tại {commit}"
+    return ([msg], []) if strict else ([], [msg])
+
+
+def verify_manifest(ctx, commit, strict=False):
+    """Kiểm tra bộ prep khớp với phiên hiện tại: split_seed, hash dữ liệu, hash trọng số O (không khớp thì DỪNG VÀ BÁO, không train lại) và
+    commit (mặc định chỉ cảnh báo, xem check_commit). Trả danh sách cảnh báo."""
     p = os.path.join(ctx.prep_dir, "prep_manifest.json")
     if not os.path.exists(p):
         raise SystemExit(f"[fs{ctx.fs}/{ctx.exp}] không có prep_manifest.json trong {ctx.prep_dir}: đây không phải output của stage prep.")
@@ -545,10 +556,11 @@ def verify_manifest(ctx, commit):
         bad.append("hash dữ liệu/split khác (nhãn hoặc F khác)")
     if m["O_hash"] != file_hash(ctx.O_path):
         bad.append("hash trọng số O khác")
-    if not C.DEV and not _commit_ok(m["commit"], commit):
-        bad.append(f"commit prep {m['commit']} != commit hiện tại {commit}")
+    cbad, warn = check_commit(m["commit"], commit, strict)
+    bad += cbad
     if bad:
         raise SystemExit(f"[fs{ctx.fs}/{ctx.exp}] prep không khớp phiên hiện tại: {'; '.join(bad)}. Dừng và báo (không tự chạy tiếp).")
+    return [f"[fs{ctx.fs}/{ctx.exp}] {w}" for w in warn]
 
 
 def bench_stage(env, ctx, method, commit):
@@ -626,6 +638,21 @@ def load_hparams(out, method):
     return hp, int(ts)
 
 
+def tuning_decision(r, accept):
+    """Kết quả tuning -> ('ok' | 'accepted' | 'failed', ghi chú). 'accepted': tuning bị gắn cờ nhưng người dùng chủ động chấp nhận bằng
+    --accept-tuning-flags và có bộ siêu tham số để dùng; kết quả này luôn mang cờ trong summary.md. Không đổi mục tiêu hay ngưỡng cờ."""
+    if r.get("status") != "failed":
+        return "ok", ""
+    if accept and r.get("hp") and int(r.get("t_star") or 0) > 0:
+        return "accepted", ("Optuna bị gắn cờ nhưng được chấp nhận theo --accept-tuning-flags (quyết định của người dùng, không phải của "
+                            "spec mục 3c): " + "; ".join(r.get("failure_reasons", [])))
+    return "failed", ""
+
+
+def save_method_flags(env, method):
+    json.dump(sorted(set(env.commit_flags)), open(os.path.join(env.out, f"flags_method_{method}.json"), "w"), ensure_ascii=False, indent=1)
+
+
 def optuna_method(env, method, reuse, commit):
     """Optuna cho một phương pháp (A, forget set 0, ALL, seed 0), không dùng R. Ghi hparams_<method>.json. Raise OutOfTime nếu hết giờ,
     TuningFailed nếu không tuning được."""
@@ -636,7 +663,8 @@ def optuna_method(env, method, reuse, commit):
                          "trong --forget-sets và --datasets.")
     banner(f"Optuna {method} (A, forget set 0, ALL, seed 0): J không dùng R (F_cal, tune_retain_idx, tune_test_idx)")
     ctx = make_ctx(env, 0, "A")
-    verify_manifest(ctx, commit)
+    for w in verify_manifest(ctx, commit, env.strict_commit):
+        print(f"  CẢNH BÁO: {w}", flush=True)
     run_diagnostics(ctx, env.out)
     tuner = Tuner(ctx, env.out, dev_steps=env.dev_steps)
     print(f"  J của O = {tuner.j_O:.4f} (J1 {tuner.j1_O:.4f}, J2 {tuner.j2_O:.4f}); KL(R||O) trên F_cal = {tuner.kl0:.4f}; "
@@ -650,18 +678,25 @@ def optuna_method(env, method, reuse, commit):
     print(f"  Optuna {method}: {r['status']}, {r['n_trials']} trial, J bộ chọn (trung bình 3 seed) {r.get('value_mean', float('nan')):.4f} "
           f"so với O {tuner.j_O:.4f} (giảm {r.get('gain_ratio', 0.0) * 100:.1f}%)", flush=True)
     append_verify_diag(env.out, method, r)
-    if r["status"] == "failed":
+    decision, note = tuning_decision(r, env.accept_flags)
+    if decision == "failed":
         open(os.path.join(env.out, f"TUNING_FAILED_{method}.md"), "w", encoding="utf-8").write(
             f"# TUNING_FAILED ({method})\n\nOptuna không tuning được; dừng và báo, không tự chạy tiếp (mục 3c).\n\n- "
-            + "\n- ".join(r["failure_reasons"]) + f"\n\nBảng trial: `optuna_trials_{method}.csv`.\n")
+            + "\n- ".join(r["failure_reasons"]) + f"\n\nBảng trial: `optuna_trials_{method}.csv`.\n\n"
+            "Nếu bạn chủ động chấp nhận bộ này dù bị gắn cờ, chạy lại với `--accept-tuning-flags` (kết quả sẽ mang cờ trong summary.md).\n")
         raise TuningFailed(method)
+    if decision == "accepted":
+        print("  CẢNH BÁO: " + note, flush=True)
+        env.commit_flags.append(f"{method}: {note}")
+        save_method_flags(env, method)
+        open(os.path.join(env.out, f"TUNING_ACCEPTED_{method}.md"), "w", encoding="utf-8").write(f"# TUNING_ACCEPTED ({method})\n\n{note}\n")
     t_star = derive_t_star(r)
     if not t_star or t_star <= 0:
         raise SystemExit(f"T* không hợp lệ cho {method}: {t_star}")
     json.dump(dict(method=method, hp=r["hp"], t_star=int(t_star), milestones=list(C.V3_MILESTONES), tmax_factor=C.V3_TMAX_FACTOR,
                    frozen=True, source=HP_SOURCE, commit=get_commit(), gpu=gpu_name(ctx.device), tuned_on="A, forget set 0, ALL, seed 0",
                    n_trials=r["n_trials"], j_O=tuner.j_O, best_value=r["best_value"], value_mean=r["value_mean"], value_std=r["value_std"],
-                   verify=r.get("verify"), ckpt_max=C.V3_MAX_CKPT), open(hp_file(env.out, method), "w"), indent=1, ensure_ascii=False)
+                   verify=r.get("verify"), accepted_with_flags=(note or None), ckpt_max=C.V3_MAX_CKPT), open(hp_file(env.out, method), "w"), indent=1, ensure_ascii=False)
     print(f"đã đóng băng {hp_file(env.out, method)}: T* = {t_star}")
 
 
@@ -756,8 +791,11 @@ def method_stage(env, method, hp_src, reuse, commit, state):
     for fs in env.forget_sets:
         for ds in env.datasets:
             def check(fs=fs, ds=ds):
-                verify_manifest(make_ctx(env, fs, ds), commit)
+                for w in verify_manifest(make_ctx(env, fs, ds), commit, env.strict_commit):
+                    print(f"CẢNH BÁO: {w}", flush=True)
+                    env.commit_flags.append(w)
             safe_dataset(env, env.out, fs, ds, check, state)
+    json.dump(sorted(set(env.commit_flags)), open(os.path.join(env.out, f"flags_method_{method}.json"), "w"), ensure_ascii=False, indent=1)
     if len(state["skip"]) == len(env.forget_sets) * len(env.datasets):
         return
     first = next((fs, ds) for fs in env.forget_sets for ds in env.datasets if (fs, ds) not in state["skip"])
@@ -872,7 +910,8 @@ def link_inputs(out, inputs, forget_sets, datasets):
                         os.symlink(os.path.abspath(sp), dp)
                         n_link += 1
         for f in sorted(os.listdir(inp)):
-            if (f.startswith(("hparams_", "bench_", "tune_result_", "optuna_trials_", "tune_curve_", "TUNING_FAILED_")) or f == "diag.md") \
+            if (f.startswith(("hparams_", "bench_", "tune_result_", "optuna_trials_", "tune_curve_", "TUNING_FAILED_", "flags_method_"))
+                    or f == "diag.md") \
                     and os.path.isfile(os.path.join(inp, f)) and not os.path.exists(os.path.join(out, f)):
                 shutil.copy2(os.path.join(inp, f), os.path.join(out, f))
     print(f"report: đã gộp {len(inputs)} input ({n_link} liên kết)", flush=True)
@@ -888,6 +927,9 @@ def report_stage(env, inputs, flags, status):
             p = os.path.join(env.out, f"fs{fs}", ds, "flags.json")
             if os.path.exists(p):
                 flags += json.load(open(p))
+    for f in sorted(os.listdir(env.out)):
+        if f.startswith("flags_method_") and f.endswith(".json"):
+            flags += [f"{f[len('flags_method_'):-len('.json')]}: {w}" for w in json.load(open(os.path.join(env.out, f)))]
     if status != "xong":
         flags.append(f"pipeline dừng sớm: {status}; kết quả chưa đủ")
     from src.evaluate_v3 import inventory
@@ -944,6 +986,11 @@ def main_pipeline(argv=None):
     ap.add_argument("--reuse", "--resume-dir", dest="reuse", default="", help="output của phiên trước để chạy tiếp")
     ap.add_argument("--hparams-file", default="", help="bộ hparams đã chốt kèm T_star (mục 3d): file theo phương pháp hoặc nhiều phương pháp; "
                                                        "mặc định dùng hparams_<method>.json hoặc hparams_v3_frozen.json cạnh run_v3.py nếu có")
+    ap.add_argument("--strict-commit", action="store_true",
+                    help="stage method: commit khác commit của prep thì dừng (mặc định chỉ cảnh báo trong summary.md; hash dữ liệu, split, O vẫn được kiểm)")
+    ap.add_argument("--accept-tuning-flags", action="store_true",
+                    help="Optuna bị gắn cờ (Spearman < 0.3, KL tệ hơn O, ...) nhưng vẫn dùng bộ tốt nhất để chạy tiếp; quyết định của người dùng, "
+                         "ghi cờ vào summary.md. Cần tune_result_<method>.json (qua --resume-dir) hoặc chạy lại Optuna")
     ap.add_argument("--same-epoch", action="store_true",
                     help="thêm biến thể phụ ALL cùng số epoch trên forget set (mục 5; không thuộc các run chính)")
     ap.add_argument("--q-extra", action="store_true", help="thêm q = 80% cho B (trừ SCRUB), nếu còn giờ (mục 7)")
@@ -978,7 +1025,8 @@ def main_pipeline(argv=None):
     env = SimpleNamespace(out=out, prep_out=prep_dir if a.stage == "method" else out, datasets=datasets, forget_sets=forget_sets,
                           extras=extras, quota=a.gpu_quota_hours, method_secs={}, methods=methods,
                           budget=Budget(a.time_budget_hours), t_star={}, fsenvs={}, dev_steps=a.dev_steps or None,
-                          dev_epochs=a.dev_epochs or None, dev_trials=a.dev_trials or None, invalid_runs=[])
+                          dev_epochs=a.dev_epochs or None, dev_trials=a.dev_trials or None, invalid_runs=[],
+                          strict_commit=a.strict_commit, commit_flags=[], accept_flags=a.accept_tuning_flags)
     inputs = resolve_inputs(a.inputs) if (a.stage == "report" and (a.inputs == "auto" or a.inputs)) else \
         [x.strip() for x in a.inputs.split(",") if x.strip()]
     if a.stage == "report":
