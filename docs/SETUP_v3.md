@@ -91,7 +91,7 @@ Lần chạy đầu: NegGrad và SCRUB bị **NaN** gần như mọi run (NegGra
 
 **Khởi động nóng (đỡ chạy lại):** enqueue vào đầu study các cấu hình tốt của lần tuning theo R: NegGrad {lr 4.7e-4, mom 0.9, clip 0.47, bs 32, bn eval; lr 3.3e-4, mom 0.9, clip 4.08, bs 32, bn train}, SalUn {lr 3.8e-4, ratio 0.5, clip 7.1, bn train}, SCRUB {lr 3.4e-5, alpha 0.1, gamma 0.99, T 2, clip 7.4, bn train}, cộng cấu hình mặc định REGUN. Đây chỉ là điểm xuất phát; J được tính lại.
 
-**Cấu hình:** `TPESampler(seed=0, multivariate=True, n_startup_trials=20)`; storage sqlite để chạy tiếp; **pruner chỉ cắt khi NaN hoặc TA giảm > 15 điểm**. Số trial và timeout cho mỗi phiên notebook phương pháp: NegGrad 200 (60 phút), SCRUB 150 (180 phút), SalUn 200 (60 phút). Không chạy song song trên cùng GPU.
+**Cấu hình:** `TPESampler(seed=0, multivariate=True, n_startup_trials=20)`; storage sqlite để chạy tiếp; **pruner chỉ cắt khi NaN hoặc TA giảm > 15 điểm**. Số trial và timeout cho mỗi phiên notebook phương pháp: NegGrad 200 (60 phút), SCRUB 150 (360 phút), SalUn 200 (60 phút). Không chạy song song trên cùng GPU.
 
 **Không gian tìm kiếm (giữ như lần trước, đã nới biên):**
 | Phương pháp | Tham số |
@@ -202,7 +202,7 @@ Lưu ý: nhiều phương pháp unlearn chạy ít bước hơn retrain nhiều 
 | nb0_prep | O, R, R2 và R_s ×3 cho A và B, điểm số | khoảng 1.5–2 giờ |
 | nb1_neggrad | Optuna 60 phút + 78 run (A và B, mỗi run khoảng 24 s tới 1.5 T\* cộng đánh giá) | khoảng 2–2.5 giờ |
 | nb2_salun | Optuna 60 phút + 78 run SalUn (mỗi run khoảng 10 s tới 1.5 T\* cộng đánh giá) | khoảng 1.5–2 giờ |
-| nb3_scrub | Optuna 180 phút + chạy lại top-5 x 3 seed (≈ 1 giờ) + 54 run (≈ 4 giờ nếu mỗi run ≈ 265 s) | khoảng 8 giờ |
+| nb3_scrub | Optuna 360 phút + chạy lại top-5 x 3 seed (≈ 1 giờ) + 54 run (≈ 4 giờ nếu mỗi run ≈ 265 s) | khoảng 11 giờ: vượt một phiên, chia hai phiên bằng `RESUME.md` |
 | nb4_report | gộp, nội suy, CI | CPU, dưới 30 phút |
 
 Thứ tự chạy: **nb0 trước**; nb1, nb2, nb3 chạy độc lập (phiên Kaggle khác nhau hoặc nối tiếp); nb4 cuối. Nếu phiên 11 giờ không đủ cho một notebook, dùng `RESUME.md` và `--resume-dir`.
