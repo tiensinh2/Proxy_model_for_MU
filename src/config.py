@@ -150,7 +150,7 @@ V3_TUNE_NAN_MAX_FRAC = 0.5              # tỉ lệ trial NaN > 50% thì báo "k
 V3_TUNE_STARTUP = 20                    # TPESampler n_startup_trials
 V3_TUNE_BOUNDARY = 0.05                 # tham số liên tục nằm trong 5% khoảng log gần biên thì coi là "sát biên"
 V3_TUNE_MIN_SPEARMAN = 0.3              # kiểm chứng: Spearman(J, KL(R||U)) < 0.3 thì gắn cờ
-V3_OPTUNA = dict(neggrad=dict(n=200, minutes=60), scrub=dict(n=150, minutes=360), salun=dict(n=200, minutes=60))
+V3_OPTUNA = dict(neggrad=dict(n=200, minutes=60), scrub=dict(n=150, minutes=180), salun=dict(n=200, minutes=60))
 # Khởi động nóng (mục 3c): cấu hình tốt của lần tuning theo R, enqueue vào đầu study (J được tính lại), cộng cấu hình mặc định REGUN.
 V3_WARM_START = dict(
     neggrad=[dict(bn_mode="eval", lr=4.7e-4, momentum=0.9, clip_norm=0.47, forget_bs=32, max_steps=300),
