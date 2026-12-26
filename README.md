@@ -165,3 +165,18 @@ Mỗi notebook phương pháp đo `bench_<m>.json` ở đầu phiên: 1 epoch tr
 
 ### Kiểm tra
 `MU_DEV=1 python tests_v3.py` (phần không cần GPU chạy được trên CPU). DEV dùng ảnh giả và mạng hẹp, chỉ kiểm tra pipeline.
+
+## v4.1: dừng R_s theo H, ngưỡng/k, điều khiển mức quên λ
+
+Đặc tả gốc: [docs/SETUP_v4.md](docs/SETUP_v4.md). Hướng dẫn cài đặt và các quyết định ở chỗ đặc tả để mở: [docs/RUN_v4.md](docs/RUN_v4.md). v1, v2, v3.1 vẫn giữ nguyên.
+
+Chạy theo thứ tự 9 notebook trong `notebooks/kaggle_v4_*`. Mỗi notebook lưu output tích lũy riêng, gắn output của notebook trước vào notebook sau. **Không dùng output v3.1.** Với v4, V được tách trước khi train O; R/R2 chỉ dùng cho đánh giá, trừ việc phát triển phương pháp E1/E2 dựa trên nhãn need của F_cal. Test chỉ báo cáo. Nếu E3 không qua cổng thì dừng trước E4.
+
+```bash
+python tests_v4.py
+python run.py --exp v4 --stage prep --out /kaggle/working/v4_prep
+python run.py --exp v4 --stage rs_stop --inputs /kaggle/input/v4-prep --out /kaggle/working/v4_rs_stop
+# tiếp theo rs_size, tune, neggrad, salun, scrub, report, large
+```
+
+Chưa có kết quả thực nghiệm v4.1. Không commit dataset, checkpoint, logits hay số chưa chạy.
