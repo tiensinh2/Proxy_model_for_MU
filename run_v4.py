@@ -83,6 +83,43 @@ def merge_inputs(out, inputs):
                 dst.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(f,dst)
 
 
+def migrate_proxy_fix(out, old_manifest, new_manifest):
+    """Migrate only verified v4.1 prep/E1 or incomplete E2 outputs from the known baseline."""
+    allowed = {"1cb42e79b5178185d9dea0db85e786b2e7ab9168",
+               "7249a56c7837bf1d304498a4423593f8cb8517c4"}
+    if (old_manifest.get("commit") not in allowed or old_manifest.get("version") != v.VERSION
+            or old_manifest.get("dev") or new_manifest.get("dev")):
+        raise Stop("unknown input provenance: cannot migrate this commit")
+    if (out/"DONE_rs_size").exists() or (out/"E2_choice.json").exists() or (out/"tuning").exists():
+        raise Stop("completed E2/tuning results cannot be migrated automatically")
+    checked = []
+    for exp in v.DATASETS:
+        root=out/exp
+        if not (root/"prep_manifest.json").exists() or not done(root/"ref"):
+            raise Stop(f"missing verified prep for {exp}")
+        for rel,sha in read(root/"prep_manifest.json").items():
+            if not (root/rel).is_file() or digest(root/rel)!=sha:
+                raise Stop(f"prep artifact mismatch: {exp}/{rel}")
+        split=load_np(root/"split.npz")
+        v.validate_split(split,len(split["train_label"]))
+        for group in ("rs","rs_h"):
+            for d in sorted((root/group).glob("*")):
+                if not d.is_dir() or not (d/"DONE").exists():
+                    continue
+                if not done(d): raise Stop(f"incomplete run {d}")
+                match=__import__("re").fullmatch(r"(oc20|oc30|oc50|plateau)_k(5|10|20|40)_s([012])_h([0-3])",d.name)
+                if not match: raise Stop(f"unknown proxy run {d}")
+                k,seed,h=(int(match.group(i)) for i in (2,3,4))
+                a=load_np(d/"scores.npz")
+                expected_s,expected_h=v.proxy_split(split,k*len(split["F_ids"]),seed,h)
+                if not np.array_equal(a["S"],expected_s) or not np.array_equal(a["H"],expected_h):
+                    raise Stop(f"proxy split changed: cannot reuse {d}")
+                checked.append(str(d.relative_to(out)))
+    write(out/"migration_proxy_fix.json",dict(from_commit=old_manifest["commit"],
+          to_commit=new_manifest["commit"],verified_proxy_runs=checked,
+          note="Historical results retain original commit in logs; reused only after S/H identity and artifact hash checks."))
+
+
 class Budget:
     def __init__(self,hours): self.end=time.monotonic()+hours*3600; self.speeds={}
     def left(self): return self.end-time.monotonic()
@@ -428,6 +465,7 @@ def main(argv=None):
     ap.add_argument("--out",required=True)
     ap.add_argument("--inputs",default="")
     ap.add_argument("--resume-dir",default="")
+    ap.add_argument("--migrate-proxy-fix",action="store_true", help="verify and reuse baseline prep/E1 and unfinished E2 after proxy allocation fix")
     ap.add_argument("--time-budget-hours",type=float,default=9.5)
     ap.add_argument("--tune-method",choices=v.METHODS)
     ap.add_argument("--large-data",help="path to verified ImageNet32/ImageNet100 training npy directory")
@@ -445,7 +483,9 @@ def main(argv=None):
         manifest=dict(version=v.VERSION,commit=commit,dev=C.DEV)
         if C.DEV: raise Stop("MU_DEV is not an experimental data source for v4")
         if (out/"manifest_v4.json").exists() and read(out/"manifest_v4.json")!=manifest:
-            raise Stop("manifest commit/version mismatch")
+            if not args.migrate_proxy_fix:
+                raise Stop("manifest commit/version mismatch; use --migrate-proxy-fix only for verified baseline output")
+            migrate_proxy_fix(out,read(out/"manifest_v4.json"),manifest)
         write(out/"manifest_v4.json",manifest)
         budget=Budget(args.time_budget_hours)
         if args.stage=="report":

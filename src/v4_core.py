@@ -86,7 +86,31 @@ def validate_split(z, n, n_v=2500, n_f=500):
 
 def proxy_split(z, m, seed, h_seed=0, h_n=5000):
     labels, Dr = z["train_label"], z["D_r_ids"]
-    S = stratified(Dr, labels, m, (51, seed))
+    # Reserve the exact class quotas required for H before allocating S.
+    classes = np.unique(labels)
+    base, extra = divmod(h_n, len(classes))
+    h_order = rng(52, seed, h_seed).permutation(classes)
+    reserve = {int(c): base + int(i < extra) for i, c in enumerate(h_order)}
+    # H seeds may change the remainder allocation. CIFAR has no remainder.
+    capacity = {int(c): int(np.sum(labels[Dr] == c)) - reserve[int(c)] for c in classes}
+    if any(x < 0 for x in capacity.values()) or sum(capacity.values()) < m:
+        raise ValueError("insufficient per-class capacity for S while reserving H")
+    g = rng(51, seed)
+    order = g.permutation(classes)
+    q, r = divmod(m, len(classes))
+    quota = {int(c): min(q + int(i < r), capacity[int(c)]) for i, c in enumerate(order)}
+    remaining = m - sum(quota.values())
+    while remaining:
+        eligible = [int(c) for c in order if quota[int(c)] < capacity[int(c)]]
+        if not eligible:
+            raise ValueError("cannot allocate S while reserving H")
+        for c in eligible:
+            if not remaining:
+                break
+            quota[c] += 1
+            remaining -= 1
+    S = np.sort(np.concatenate([g.choice(Dr[labels[Dr] == c], quota[int(c)], replace=False)
+                                for c in order]))
     H = stratified(np.setdiff1d(Dr, S), labels, h_n, (52, seed, h_seed))
     assert not np.intersect1d(S, H).size
     assert not np.intersect1d(np.r_[S,H], np.r_[z["F_ids"],z["V"]]).size

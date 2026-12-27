@@ -60,3 +60,10 @@ python -m compileall -q run_v4.py src/v4_core.py src/train_v4.py src/tune_v4.py 
 ```
 
 Tests CPU kiểm tra logic/split/threshold/calibration/CI/kế hoạch run. Chạy thêm kiểm tra có torch và GPU ở notebook prep. Không lấy smoke/test giả làm kết quả nghiên cứu.
+
+
+## Sửa phân tầng S khi lớp thiếu ảnh
+
+S được phân bổ gần đều theo lớp, giới hạn bởi số ảnh còn lại sau khi dành đủ quota H; số thiếu được phân phối vòng qua những lớp còn khả năng. CIFAR vẫn giữ đúng |S| = κ × 500 và H = 50 mỗi lớp. Nếu không đủ tổng khả dụng thì dừng. Hạt giống cố định, không trùng mẫu. Với những phân chia cũ vốn đủ quota, S/H không đổi.
+
+Chỉ với output v4.1 gốc (commit 1cb42e79 hoặc 7249a56c), có thể dùng cờ --migrate-proxy-fix để tiếp tục output prep/E1 hoặc E2 chưa xong. Code kiểm tra hash của prep và các run đã hoàn thành, tính lại S/H, chỉ tái sử dụng nếu từng tập trùng tuyệt đối; ghi migration_proxy_fix.json để giữ nguồn gốc commit cũ. Không tự chuyển output E2 đã hoàn tất hoặc tuning. Nếu kiểm tra không đạt, dừng và báo. Tiếp tục theo cùng commit mới cho mọi stage sau.

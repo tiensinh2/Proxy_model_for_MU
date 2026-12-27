@@ -29,6 +29,32 @@ class DesignTests(unittest.TestCase):
                     np.testing.assert_equal(S,S2)
                     self.assertFalse(np.array_equal(H,H2))
 
+    def test_imbalanced_proxy_reserves_H(self):
+        labels = np.repeat(np.arange(100), 500)
+        # Mimic CIFAR-100N after V/F: class 45 has 193 available images.
+        keep = np.ones(len(labels), dtype=bool)
+        keep[np.flatnonzero(labels == 45)[193:]] = False
+        dr = np.flatnonzero(keep)
+        split = {"train_label": labels, "D_r_ids": dr,
+                 "F_ids": np.array([], dtype=int), "V": np.array([], dtype=int)}
+        for seed in v.SEEDS:
+            S, H = v.proxy_split(split, 20000, seed)
+            self.assertEqual(len(S), 20000)
+            self.assertEqual(len(H), 5000)
+            self.assertEqual(np.sum(labels[S] == 45), 143)
+            np.testing.assert_array_equal(np.bincount(labels[H], minlength=100), 50)
+            self.assertEqual(len(np.intersect1d(S, H)), 0)
+            S2, H2 = v.proxy_split(split, 20000, seed)
+            np.testing.assert_array_equal(S, S2)
+            np.testing.assert_array_equal(H, H2)
+
+    def test_impossible_reservation_fails(self):
+        labels = np.repeat(np.arange(100), 60)
+        split = {"train_label": labels, "D_r_ids": np.arange(len(labels)),
+                 "F_ids": np.array([], dtype=int), "V": np.array([], dtype=int)}
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            v.proxy_split(split, 1001, 0)
+
     def test_threshold(self):
         z=np.array([[4.,0.],[0.,5.],[.2,.3],[.6,.3],[0.,1.]])
         y=np.zeros(5,dtype=int)
@@ -79,6 +105,39 @@ class DesignTests(unittest.TestCase):
             mark(d); self.assertTrue(done(d))
             (d/"test.txt").write_text("other")
             with self.assertRaises(Stop): done(d)
+
+    def test_migration_verifies_old_proxy_splits(self):
+        from run_v4 import save_np, write, mark, digest, migrate_proxy_fix, Stop
+        with tempfile.TemporaryDirectory() as tmp:
+            out=Path(tmp)
+            y=np.repeat(np.arange(100),500)
+            for exp in ("A", "B"):
+                root=out/exp
+                root.mkdir()
+                split=v.make_split(y,y,"A")
+                save_np(root/"split.npz",**split)
+                ref=root/"ref"
+                ref.mkdir()
+                (ref/"model.pt").write_bytes(b"reference")
+                mark(ref)
+                write(root/"prep_manifest.json",{"split.npz":digest(root/"split.npz"),
+                                                   "ref/DONE":digest(ref/"DONE")})
+                d=root/"rs"/"oc50_k20_s0_h0"
+                S,H=v.proxy_split(split,10000,0)
+                save_np(d/"scores.npz",S=S,H=H)
+                mark(d)
+            old={"version":"4.1","commit":"1cb42e79b5178185d9dea0db85e786b2e7ab9168","dev":False}
+            new={"version":"4.1","commit":"new","dev":False}
+            migrate_proxy_fix(out,old,new)
+            self.assertTrue((out/"migration_proxy_fix.json").exists())
+            d=out/"B"/"rs"/"oc50_k20_s0_h0"
+            a=np.load(d/"scores.npz")
+            S=a["S"].copy(); H=a["H"].copy(); a.close()
+            S[0]=H[0]
+            save_np(d/"scores.npz",S=S,H=H)
+            mark(d)
+            with self.assertRaisesRegex(Stop,"proxy split changed"):
+                migrate_proxy_fix(out,old,new)
 
     def test_report_partial_fixture(self):
         from run_v4 import save_np,write,mark,run_id
